@@ -121,7 +121,7 @@
   "panel.auth.title": "Inicio Bilibili",
   "panel.auth.loggedIn": "Conectado",
   "panel.auth.loggedOut": "No conectado",
-  "panel.auth.scanHint": "Escanea con la app de Bilibili y pulsa Verificar inicio",
+  "panel.auth.scanHint": "Escanea con la app de Bilibili y pulsa Confirmar escaneo QR",
   "panel.auth.refreshHint": "Haz clic en el código QR para actualizar",
   "panel.auth.loginDone": "Inicio correcto",
   "panel.auth.logoutDone": "Sesión cerrada",
@@ -905,5 +905,9 @@
   "panel.interaction.module.danmakuFilter.prefixes": "Prefijos ignorados (uno por línea)",
   "panel.interaction.module.danmakuFilter.hint": "Compara solo el inicio tras los espacios iniciales y distingue mayúsculas de minúsculas. Los espacios en blanco consecutivos en prefijos y chat se reducen a un espacio. Hasta 32 prefijos de 64 caracteres. Una lista vacía no filtra nada. Guarda los cambios.",
   "panel.interaction.module.danmakuFilter.reset": "Restaurar prefijos predeterminados",
-  "panel.interaction.module.danmakuFilter.invalid": "La lista es demasiado larga. Usa como máximo 32 prefijos de hasta 64 caracteres cada uno."
+  "panel.interaction.module.danmakuFilter.invalid": "La lista es demasiado larga. Usa como máximo 32 prefijos de hasta 64 caracteres cada uno.",
+  "panel.auth.checking": "Comprobando estado de inicio de sesión...",
+  "panel.auth.unverified": "Estado de inicio de sesión sin verificar; haz clic en Comprobar sesión para reintentar",
+  "panel.auth.checkFailed": "Error al comprobar el inicio de sesión; haz clic en Comprobar sesión para reintentar",
+  "panel.actions.biliQrCheck": "Confirmar escaneo QR"
 }

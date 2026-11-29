@@ -12,6 +12,7 @@ import {
   useEffect,
   useState,
 } from "@neko/plugin-ui"
+import type { BiliAccountState, BiliQrSession } from "./panel_state"
 
 type PanelTranslator = (key: string) => string
 
@@ -255,53 +256,73 @@ export function unwrapActionResult(envelope: any): Record<string, any> {
 
 export function AuthCard({
   t,
-  loginState,
-  loginLoggedIn,
-  loginName,
-  loginUid,
-  disabled = false,
-  logoutDisabled = disabled,
+  account,
+  qrSession,
+  loginDisabled = false,
+  statusCheckDisabled = false,
+  qrCheckDisabled = loginDisabled,
+  logoutDisabled = statusCheckDisabled,
   onLogin,
-  onLoginCheck,
+  onStatusCheck,
+  onQrCheck,
+  onCancelQr,
   onLogout,
 }: {
   t: PanelTranslator
-  loginState: any
-  loginLoggedIn: boolean
-  loginName: string
-  loginUid: string
-  disabled?: boolean
+  account: BiliAccountState
+  qrSession: BiliQrSession | null
+  loginDisabled?: boolean
+  statusCheckDisabled?: boolean
+  qrCheckDisabled?: boolean
   logoutDisabled?: boolean
   onLogin: () => void
-  onLoginCheck: () => void
+  onStatusCheck: () => void
+  onQrCheck: () => void
+  onCancelQr: () => void
   onLogout: () => void
 }) {
+  const loginLoggedIn = account.phase === "authenticated"
+  const statusLine = loginLoggedIn
+    ? t("panel.auth.loggedIn") + (account.username ? ": " + account.username : "") + (account.uid ? " (UID " + account.uid + ")" : "")
+    : account.phase === "loading" || account.phase === "idle"
+      ? t("panel.auth.checking")
+      : account.phase === "unverified"
+        ? t("panel.auth.unverified") + (account.uid ? " (UID " + account.uid + ")" : "")
+        : account.phase === "error"
+          ? t("panel.auth.checkFailed")
+          : t("panel.auth.loggedOut")
+
   return (
     <Card title={t("panel.auth.title")}>
       <Stack>
-        <Text>
-          {loginLoggedIn
-            ? t("panel.auth.loggedIn") + (loginName ? ": " + loginName : "") + (loginUid ? " (UID " + loginUid + ")" : "")
-            : t("panel.auth.loggedOut")}
-        </Text>
+        <Text>{statusLine}</Text>
         {loginLoggedIn ? (
           <Grid cols={2}>
-            <Button tone="info" disabled={disabled} onClick={onLoginCheck}>{t("panel.actions.biliLoginCheck")}</Button>
+            <Button tone="info" disabled={statusCheckDisabled} onClick={onStatusCheck}>{t("panel.actions.biliLoginCheck")}</Button>
             <Button tone="danger" disabled={logoutDisabled} onClick={onLogout}>{t("panel.actions.biliLogout")}</Button>
           </Grid>
         ) : (
           <Stack>
             <Grid cols={2}>
-              <Button tone="info" disabled={disabled} onClick={onLogin}>{t("panel.actions.biliLogin")}</Button>
-              <Button tone="success" disabled={disabled} onClick={onLoginCheck}>{t("panel.actions.biliLoginCheck")}</Button>
-              {loginState?.logout_error ? <Button tone="danger" disabled={logoutDisabled} onClick={onLogout}>{t("panel.actions.biliLogout")}</Button> : null}
+              {qrSession ? (
+                <>
+                  <Button tone="default" disabled={qrCheckDisabled} onClick={onCancelQr}>{t("panel.actions.cancel")}</Button>
+                  <Button tone="success" disabled={qrCheckDisabled} onClick={onQrCheck}>{t("panel.actions.biliQrCheck")}</Button>
+                </>
+              ) : (
+                <>
+                  <Button tone="info" disabled={loginDisabled} onClick={onLogin}>{t("panel.actions.biliLogin")}</Button>
+                  <Button tone="success" disabled={statusCheckDisabled} onClick={onStatusCheck}>{t("panel.actions.biliLoginCheck")}</Button>
+                </>
+              )}
+              {account.logout_error ? <Button tone="danger" disabled={logoutDisabled} onClick={onLogout}>{t("panel.actions.biliLogout")}</Button> : null}
             </Grid>
-            {loginState?.qrcode_image ? (
+            {qrSession?.qrcode_image ? (
               <Stack>
                 {/* hosted-ui strips data: URLs from img src, so the QR code uses a CSS background image. */}
                 <button
                   type="button"
-                  disabled={disabled}
+                  disabled={loginDisabled}
                   onClick={onLogin}
                   aria-label={t("panel.auth.refreshHint")}
                   title={t("panel.auth.refreshHint")}
@@ -312,9 +333,9 @@ export function AuthCard({
                     padding: "8px",
                     borderRadius: "8px",
                     border: "none",
-                    cursor: disabled ? "not-allowed" : "pointer",
+                    cursor: loginDisabled ? "not-allowed" : "pointer",
                     backgroundColor: "#ffffff",
-                    backgroundImage: `url("${loginState.qrcode_image}")`,
+                    backgroundImage: `url("${qrSession.qrcode_image}")`,
                     backgroundRepeat: "no-repeat",
                     backgroundPosition: "center",
                     backgroundSize: "contain",
@@ -323,9 +344,10 @@ export function AuthCard({
                 />
                 <Text>{t("panel.auth.scanHint")}</Text>
                 <Text>{t("panel.auth.refreshHint")}</Text>
+                {qrSession.message ? <Text>{qrSession.message}</Text> : null}
               </Stack>
             ) : null}
-            {loginState?.message ? <Text>{loginState.message}</Text> : null}
+            {!qrSession && account.message ? <Text>{account.message}</Text> : null}
           </Stack>
         )}
       </Stack>

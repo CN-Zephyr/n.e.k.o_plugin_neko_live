@@ -131,3 +131,53 @@ export const sandboxDefaults = {
 export const presetViewer = {
   uid: "9000000000000001",
 }
+
+export type BiliAuthPhase = "idle" | "loading" | "authenticated" | "unauthenticated" | "unverified" | "error"
+
+export type BiliAccountState = {
+  phase: BiliAuthPhase
+  uid: string
+  username: string
+  message: string
+  logout_error?: string
+}
+
+export type BiliQrSession = {
+  status: "qrcode_ready" | "waiting" | "scanning" | "confirming"
+  qrcode_image: string
+  message: string
+}
+
+export const INITIAL_BILI_ACCOUNT_STATE: BiliAccountState = {
+  phase: "idle",
+  uid: "",
+  username: "",
+  message: "",
+}
+
+export const ACTIVE_BILI_QR_STATUSES = ["qrcode_ready", "waiting", "scanning", "confirming"] as const
+
+export function isActiveBiliQrStatus(status: unknown): status is BiliQrSession["status"] {
+  return typeof status === "string" && (ACTIVE_BILI_QR_STATUSES as readonly string[]).includes(status)
+}
+
+export function normalizeBiliAccountResult(result: any): BiliAccountState {
+  const payload = result && typeof result === "object" ? result : {}
+  const authenticated =
+    payload.logged_in === true ||
+    payload.auth_state === "authenticated" ||
+    payload.status === "done" ||
+    payload.status === "already_logged_in"
+  const phase: BiliAuthPhase = authenticated
+    ? "authenticated"
+    : payload.auth_state === "unverified"
+      ? "unverified"
+      : "unauthenticated"
+  return {
+    phase,
+    uid: String(payload.uid || ""),
+    username: String(payload.username || ""),
+    message: String(payload.message || ""),
+    ...(payload.logout_error ? { logout_error: String(payload.logout_error) } : {}),
+  }
+}

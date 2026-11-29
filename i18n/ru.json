@@ -121,7 +121,7 @@
   "panel.auth.title": "Вход Bilibili",
   "panel.auth.loggedIn": "Вы вошли",
   "panel.auth.loggedOut": "Не выполнен вход",
-  "panel.auth.scanHint": "Отсканируйте в приложении Bilibili, затем нажмите «Проверить вход»",
+  "panel.auth.scanHint": "Отсканируйте в приложении Bilibili и нажмите «Проверить QR-вход»",
   "panel.auth.refreshHint": "Нажмите на QR-код, чтобы обновить",
   "panel.auth.loginDone": "Вход выполнен",
   "panel.auth.logoutDone": "Выход выполнен",
@@ -905,5 +905,9 @@
   "panel.interaction.module.danmakuFilter.prefixes": "Игнорируемые префиксы (по одному в строке)",
   "panel.interaction.module.danmakuFilter.hint": "Проверяется только начало после начальных пробелов, с учётом регистра. Повторяющиеся пробельные символы в префиксах и чате заменяются одним пробелом. До 32 префиксов, по 64 символа. Пустой список ничего не фильтрует. После правки сохраните.",
   "panel.interaction.module.danmakuFilter.reset": "Вернуть стандартные префиксы",
-  "panel.interaction.module.danmakuFilter.invalid": "Список слишком длинный. Допустимо до 32 префиксов по 64 символа."
+  "panel.interaction.module.danmakuFilter.invalid": "Список слишком длинный. Допустимо до 32 префиксов по 64 символа.",
+  "panel.auth.checking": "Проверка статуса входа...",
+  "panel.auth.unverified": "Статус входа не подтверждён; нажмите «Проверить вход», чтобы повторить",
+  "panel.auth.checkFailed": "Не удалось проверить статус входа; нажмите «Проверить вход», чтобы повторить",
+  "panel.actions.biliQrCheck": "Проверить QR-вход"
 }

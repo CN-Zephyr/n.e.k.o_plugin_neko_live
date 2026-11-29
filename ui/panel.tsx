@@ -40,8 +40,15 @@ import {
   ToggleSwitch,
   unwrapActionResult,
 } from "./panel_components"
-import type { DashboardState } from "./panel_state"
-import { configDefaults, presetViewer, sandboxDefaults } from "./panel_state"
+import type { BiliAccountState, BiliQrSession, DashboardState } from "./panel_state"
+import {
+  INITIAL_BILI_ACCOUNT_STATE,
+  configDefaults,
+  isActiveBiliQrStatus,
+  normalizeBiliAccountResult,
+  presetViewer,
+  sandboxDefaults,
+} from "./panel_state"
 import {
   activeTopicIntentLabel,
   activeTopicReplyAffordanceLabel,
@@ -71,6 +78,7 @@ import {
 import { LiveExplainSection, LiveSessionSection, RecentResultsTable, ViewerProfilesTable } from "./panel_data_sections"
 
 const ONBOARDING_STORAGE_KEY = "neko-live:onboarding:v2"
+const BILI_AUTH_RPC_TIMEOUT_MS = 15000
 const SONG_REQUEST_DEFAULT_TRIGGERS = "点歌\n我想听\n来一首\n来首\n放一首\n放首\n求歌"
 const SONG_REQUEST_PERMISSIONS = ["anyone", "fans", "guard"]
 const SONG_REQUEST_STATUSES = ["queued", "dry_run", "not_found", "empty_query", "denied", "unavailable", "error"]
@@ -187,7 +195,10 @@ export default function NekoLivePanel(props: PluginSurfaceProps<DashboardState>)
   const [lookupAvatarPreview, setLookupAvatarPreview] = useState("")
   const [liveRoomResult, setLiveRoomResult] = useState<any>(null)
   const [queriedRoomRef, setQueriedRoomRef] = useState("")
-  const [loginState, setLoginState] = useState<any>(null)
+  const [biliAccount, setBiliAccount] = useState<BiliAccountState>(INITIAL_BILI_ACCOUNT_STATE)
+  const [biliQr, setBiliQr] = useState<BiliQrSession | null>(null)
+  const biliAuthRequestSeqRef = useRef(0)
+  const biliPendingTokenRef = useRef(0)
   const [douyinAuthState, setDouyinAuthState] = useState<any>(null)
   const [twitchAuthState, setTwitchAuthState] = useState<any>(null)
   const [twitchRemainingSeconds, setTwitchRemainingSeconds] = useState(0)
@@ -498,6 +509,16 @@ export default function NekoLivePanel(props: PluginSurfaceProps<DashboardState>)
       setRoomDraft(String(config.live_room_ref || config.live_room_id || ""))
       setLiveRoomResult(null)
       setQueriedRoomRef("")
+    } else if (dialog === "account") {
+      if (
+        livePlatform === "bilibili" &&
+        biliAccount.phase !== "authenticated" &&
+        biliAccount.phase !== "loading" &&
+        !biliQr &&
+        !authPending
+      ) {
+        void refreshBiliStatus({ silent: true })
+      }
     }
     setConsoleDialog(dialog)
   }
@@ -703,49 +724,146 @@ export default function NekoLivePanel(props: PluginSurfaceProps<DashboardState>)
     }
   }
 
-  async function biliLogin() {
-    if (authPending || sessionInProgress) return
-    setAuthPending("bili_login")
+  async function callBiliAuth(action: string): Promise<any> {
+    let timerId: number | null = null
     try {
-      const result = unwrapActionResult(await props.api.call("bili_login"))
-      setLoginState(result)
-      if (result.status === "qrcode_ready") toast.info(t("panel.auth.scanHint"))
-      else if (result.logged_in || result.status === "already_logged_in" || result.status === "done") {
-        toast.success(t("panel.auth.loggedIn"))
-        await refreshDashboard(true)
-      }
-    } catch (err) {
-      toast.error(err instanceof Error ? err.message : String(err))
+      const timeoutPromise = new Promise<never>((_, reject) => {
+        timerId = window.setTimeout(() => {
+          reject(new Error(t("panel.auth.checkFailed")))
+        }, BILI_AUTH_RPC_TIMEOUT_MS)
+      })
+      const raw = await Promise.race([props.api.call(action), timeoutPromise])
+      return unwrapActionResult(raw)
     } finally {
-      setAuthPending("")
+      if (timerId !== null) window.clearTimeout(timerId)
     }
   }
 
-  async function biliLoginCheck() {
-    if (authPending || sessionInProgress) return
-    const checkingQr = ["qrcode_ready", "waiting", "scanning", "confirming", "unknown"].includes(loginState?.status)
-    const action = checkingQr ? "bili_login_check" : "bili_login_status"
-    setAuthPending(action)
+  async function refreshBiliStatus(options: { silent?: boolean; notifyToast?: boolean } = {}) {
+    const silent = options.silent === true
+    const notifyToast = options.notifyToast === true
+    if (!silent && authPending) return
+    const reqId = ++biliAuthRequestSeqRef.current
+    const pendingToken = silent ? 0 : ++biliPendingTokenRef.current
+    if (!silent) setAuthPending("bili_login_status")
+    setBiliAccount((prev) => (prev.phase === "idle" ? { ...prev, phase: "loading" } : prev))
     try {
-      const result = unwrapActionResult(await props.api.call(action))
-      const qrPending = checkingQr && ["waiting", "scanning", "confirming", "unknown"].includes(result.status)
-      setLoginState(qrPending ? { ...loginState, ...result } : result)
-      if (result.status === "done" || result.status === "already_logged_in" || result.logged_in) {
-        toast.success(t("panel.auth.loginDone"))
-        await refreshDashboard(true)
-      } else if (result.message) {
-        toast.info(result.message)
+      const result = await callBiliAuth("bili_login_status")
+      if (biliAuthRequestSeqRef.current !== reqId) return
+      const next = normalizeBiliAccountResult(result)
+      setBiliAccount(next)
+      if (next.phase === "authenticated") {
+        setBiliQr(null)
+        if (notifyToast) {
+          toast.success(t("panel.auth.loginDone"))
+          await refreshDashboard(true)
+        }
+      } else if (notifyToast) {
+        if (next.phase === "unverified") toast.warning(next.message || t("panel.auth.unverified"))
+        else if (next.message) toast.info(next.message)
       }
     } catch (err) {
+      if (biliAuthRequestSeqRef.current !== reqId) return
+      const message = err instanceof Error ? err.message : String(err)
+      setBiliAccount((prev) => (
+        prev.phase === "authenticated"
+          ? prev
+          : { ...prev, phase: "error", message }
+      ))
+      if (!silent) toast.error(message)
+    } finally {
+      if (!silent && biliPendingTokenRef.current === pendingToken) setAuthPending("")
+    }
+  }
+
+  async function biliLogin() {
+    if (authPending || sessionInProgress) return
+    const reqId = ++biliAuthRequestSeqRef.current
+    const pendingToken = ++biliPendingTokenRef.current
+    setAuthPending("bili_login")
+    try {
+      const result = await callBiliAuth("bili_login")
+      if (biliAuthRequestSeqRef.current !== reqId) return
+      if (result.logged_in || result.auth_state === "authenticated" || result.status === "already_logged_in" || result.status === "done") {
+        setBiliQr(null)
+        setBiliAccount(normalizeBiliAccountResult(result))
+        toast.success(t("panel.auth.loggedIn"))
+        await refreshDashboard(true)
+      } else if (result.status === "qrcode_ready" && result.qrcode_image) {
+        setBiliQr({
+          status: "qrcode_ready",
+          qrcode_image: String(result.qrcode_image),
+          message: String(result.message || ""),
+        })
+        toast.info(t("panel.auth.scanHint"))
+      } else {
+        setBiliQr(null)
+        if (result.message) toast.info(String(result.message))
+      }
+    } catch (err) {
+      if (biliAuthRequestSeqRef.current !== reqId) return
       toast.error(err instanceof Error ? err.message : String(err))
     } finally {
-      setAuthPending("")
+      if (biliPendingTokenRef.current === pendingToken) setAuthPending("")
     }
+  }
+
+  async function biliQrCheck() {
+    if (authPending || sessionInProgress) return
+    if (!biliQr) {
+      await refreshBiliStatus({ notifyToast: true })
+      return
+    }
+    const reqId = ++biliAuthRequestSeqRef.current
+    const pendingToken = ++biliPendingTokenRef.current
+    setAuthPending("bili_login_check")
+    try {
+      const result = await callBiliAuth("bili_login_check")
+      if (biliAuthRequestSeqRef.current !== reqId) return
+      if (result.status === "done" || result.status === "already_logged_in" || result.logged_in === true || result.auth_state === "authenticated") {
+        setBiliQr(null)
+        setBiliAccount(normalizeBiliAccountResult(result))
+        toast.success(t("panel.auth.loginDone"))
+        await refreshDashboard(true)
+      } else if (result.qr_active !== false && isActiveBiliQrStatus(result.status)) {
+        setBiliQr((prev) => (prev ? {
+          ...prev,
+          status: result.status,
+          message: String(result.message || prev.message || ""),
+        } : null))
+        if (result.message) toast.info(String(result.message))
+      } else {
+        setBiliQr(null)
+        setBiliAccount((prev) => ({
+          ...prev,
+          phase: prev.phase === "authenticated" ? "authenticated" : "unauthenticated",
+          message: String(result.message || ""),
+        }))
+        if (result.message) toast.info(String(result.message))
+      }
+    } catch (err) {
+      if (biliAuthRequestSeqRef.current !== reqId) return
+      toast.error(err instanceof Error ? err.message : String(err))
+    } finally {
+      if (biliPendingTokenRef.current === pendingToken) setAuthPending("")
+    }
+  }
+
+  function biliCancelQr() {
+    if (authPending) return
+    setBiliQr(null)
   }
 
   async function biliLogout() {
     if (authPending) return
-    await logoutPlatform("bili_logout", setLoginState, "panel.auth.logoutDone")
+    biliAuthRequestSeqRef.current += 1
+    biliPendingTokenRef.current += 1
+    setBiliQr(null)
+    await logoutPlatform(
+      "bili_logout",
+      (result) => setBiliAccount(normalizeBiliAccountResult(result)),
+      "panel.auth.logoutDone",
+    )
   }
 
   async function douyinCookieStatus() {
@@ -898,11 +1016,7 @@ export default function NekoLivePanel(props: PluginSurfaceProps<DashboardState>)
 
   useEffect(() => {
     ;(async () => {
-      try {
-        setLoginState(unwrapActionResult(await props.api.call("bili_login_status")))
-      } catch {
-        /* Login status fetch failures should not block the panel. */
-      }
+      await refreshBiliStatus({ silent: true })
       try {
         setDouyinAuthState(unwrapActionResult(await props.api.call("douyin_cookie_status")))
       } catch {
@@ -1311,9 +1425,9 @@ export default function NekoLivePanel(props: PluginSurfaceProps<DashboardState>)
   const currentRoomTitle = lookupRoomRef && lookupRoomRef === currentRoomRef
     ? String(liveRoomResult?.title || "").trim()
     : ""
-  const loginLoggedIn = !!(loginState && (loginState.logged_in === true || loginState.status === "done" || loginState.status === "already_logged_in"))
-  const loginName = (loginState && loginState.username) || ""
-  const loginUid = (loginState && loginState.uid) || ""
+  const loginLoggedIn = biliAccount.phase === "authenticated"
+  const loginName = biliAccount.username
+  const loginUid = biliAccount.uid
   const douyinLoggedIn = !!(douyinAuthState && (douyinAuthState.logged_in || douyinAuthState.has_cookie))
   const douyinUid = String((douyinAuthState && douyinAuthState.uid) || "")
   const douyinNickname = String((douyinAuthState && douyinAuthState.nickname) || "")
@@ -1401,9 +1515,13 @@ export default function NekoLivePanel(props: PluginSurfaceProps<DashboardState>)
   const showSafetyStatus = started || (!!safetyStatus && safetyStatus !== "disconnected" && safetyStatus !== "unknown")
   const accountLabel = accountReady
     ? (livePlatform === "douyin" ? (douyinNickname || douyinUid || t("panel.douyinAuth.cookieReady")) : livePlatform === "twitch" ? (twitchLogin || twitchUserId || t("panel.twitchAuth.authorized")) : (loginName || loginUid || t("panel.auth.loggedIn")))
-    : t("panel.auth.loggedOut")
+    : livePlatform === "bilibili" && biliAccount.phase === "unverified"
+      ? t("panel.auth.unverified")
+      : livePlatform === "bilibili" && (biliAccount.phase === "loading" || biliAccount.phase === "idle")
+        ? t("panel.auth.checking")
+        : t("panel.auth.loggedOut")
   const logoutError = livePlatform === "douyin" ? douyinAuthState?.logout_error
-    : livePlatform === "twitch" ? twitchAuthState?.logout_error : loginState?.logout_error
+    : livePlatform === "twitch" ? twitchAuthState?.logout_error : biliAccount.logout_error
 
   const streamThemeForm = (
     <Stack>
@@ -1679,7 +1797,20 @@ export default function NekoLivePanel(props: PluginSurfaceProps<DashboardState>)
             </Stack>
           ) : (
             <Stack>
-              <AuthCard t={t} loginState={loginState} loginLoggedIn={loginLoggedIn} loginName={loginName} loginUid={loginUid} disabled={sessionInProgress || !!authPending} logoutDisabled={!!authPending} onLogin={biliLogin} onLoginCheck={biliLoginCheck} onLogout={biliLogout} />
+              <AuthCard
+                t={t}
+                account={biliAccount}
+                qrSession={biliQr}
+                loginDisabled={sessionInProgress || !!authPending}
+                statusCheckDisabled={!!authPending}
+                qrCheckDisabled={sessionInProgress || !!authPending}
+                logoutDisabled={!!authPending}
+                onLogin={biliLogin}
+                onStatusCheck={() => { void refreshBiliStatus({ notifyToast: true }) }}
+                onQrCheck={biliQrCheck}
+                onCancelQr={biliCancelQr}
+                onLogout={biliLogout}
+              />
               {!loginLoggedIn ? (
                 <Alert tone="info">{t("panel.console.loginPrimaryHint")}</Alert>
               ) : null}

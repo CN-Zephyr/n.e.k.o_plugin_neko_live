@@ -121,7 +121,7 @@
   "panel.auth.title": "B站登录",
   "panel.auth.loggedIn": "已登录",
   "panel.auth.loggedOut": "未登录",
-  "panel.auth.scanHint": "用 B站 App 扫码，扫完点「检查登录」",
+  "panel.auth.scanHint": "用 B站 App 扫码，扫完点「确认扫码结果」",
   "panel.auth.refreshHint": "点击二维码可刷新",
   "panel.auth.loginDone": "登录成功",
   "panel.auth.logoutDone": "已退出登录",
@@ -905,5 +905,9 @@
   "panel.interaction.module.danmakuFilter.prefixes": "屏蔽前缀（每行一个）",
   "panel.interaction.module.danmakuFilter.hint": "只匹配去掉前导空白后的开头，区分大小写。前缀和弹幕内的连续空白统一为一个空格。最多32项，每项64个字符；留空不屏蔽。编辑后点击保存。",
   "panel.interaction.module.danmakuFilter.reset": "恢复默认前缀",
-  "panel.interaction.module.danmakuFilter.invalid": "前缀列表过长，请缩短后重试（最多32项，每项64个字符）。"
+  "panel.interaction.module.danmakuFilter.invalid": "前缀列表过长，请缩短后重试（最多32项，每项64个字符）。",
+  "panel.auth.checking": "正在检查登录状态...",
+  "panel.auth.unverified": "登录状态暂未验证，请点击「检查登录」重试",
+  "panel.auth.checkFailed": "检查登录状态失败，请点击「检查登录」重试",
+  "panel.actions.biliQrCheck": "确认扫码结果"
 }

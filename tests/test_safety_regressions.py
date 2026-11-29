@@ -332,6 +332,7 @@ async def test_bili_credential_profile_failure_falls_back_to_valid_credential(
 
     assert result == {
         "logged_in": True,
+        "auth_state": "authenticated",
         "uid": "42",
         "username": "",
         "message": "credential valid; account profile temporarily unavailable",
@@ -362,6 +363,7 @@ async def test_bili_credential_profile_failure_rejects_invalid_credential(
 
     assert result == {
         "logged_in": False,
+        "auth_state": "unauthenticated",
         "message": "credential could not be verified; please login again",
     }
     assert credential.validity_checks == 1
@@ -406,6 +408,9 @@ async def test_bili_login_profile_failure_keeps_valid_existing_login_without_qr(
 
     assert result == {
         "status": "already_logged_in",
+        "logged_in": True,
+        "auth_state": "authenticated",
+        "qr_active": False,
         "message": "B站凭据有效；账号资料暂不可用。",
         "uid": "42",
         "username": "",
@@ -447,6 +452,9 @@ async def test_bili_existing_login_without_uid_requires_valid_credential():
 
     assert valid_result == {
         "status": "already_logged_in",
+        "logged_in": True,
+        "auth_state": "authenticated",
+        "qr_active": False,
         "message": "B站凭据有效；账号资料暂不可用。",
         "uid": "",
         "username": "",
@@ -609,6 +617,7 @@ async def test_bili_credential_hanging_profile_falls_back_to_validity(
 
     assert result == {
         "logged_in": True,
+        "auth_state": "authenticated",
         "uid": "42",
         "username": "",
         "message": "credential valid; account profile temporarily unavailable",
@@ -644,7 +653,35 @@ async def test_bili_credential_validity_timeout_rejects_unverified_sessdata(
     elapsed = time.monotonic() - started
 
     assert result["logged_in"] is False
+    assert result["auth_state"] == "unverified"
+    assert result["uid"] == "42"
     assert elapsed < 1.0
+
+
+@pytest.mark.asyncio
+async def test_bili_login_check_unknown_state_marks_qr_inactive():
+    class FakeEvents:
+        SCAN = "scan"
+        CONF = "conf"
+        TIMEOUT = "timeout"
+        DONE = "done"
+
+    class UnknownQrSession:
+        async def check_state(self):
+            return "unexpected_sdk_state"
+
+    service = BiliAuthService(
+        credential_provider=lambda: None,
+        credential_saver=lambda _payload: True,
+        credential_reloader=lambda: None,
+    )
+    service._require_login_sdk = lambda: (object, FakeEvents)
+    service._login_session = UnknownQrSession()
+
+    result = await service.login_check()
+
+    assert result["status"] == "unknown"
+    assert result["qr_active"] is False
 
 
 @pytest.mark.asyncio

@@ -295,7 +295,7 @@ try {
     kit.render(null, authContainer)
     authContainer.remove()
   }
-  for (const terminal of ['done', 'already_logged_in', 'timeout', 'no_session']) {
+  for (const terminal of ['done', 'already_logged_in', 'timeout', 'no_session', 'unknown']) {
     const qrContainer = window.document.createElement('main')
     window.document.body.append(qrContainer)
     const qrCalls = []
@@ -304,9 +304,9 @@ try {
       state: { config: { live_platform: 'bilibili', live_room_ref: '1234' } }, t: key => key,
       api: { refresh: async () => {}, call: async action => {
         qrCalls.push(action)
-        if (action === 'bili_login_status') return { logged_in: false }
-        if (action === 'bili_login') return { status: 'qrcode_ready', qrcode_image: inlineJpeg }
-        if (action === 'bili_login_check') return { status: qrStatus }
+        if (action === 'bili_login_status') return { logged_in: false, auth_state: 'unauthenticated' }
+        if (action === 'bili_login') return { status: 'qrcode_ready', qr_active: true, qrcode_image: inlineJpeg }
+        if (action === 'bili_login_check') return { status: qrStatus, qr_active: qrStatus !== terminal }
         return {}
       } },
     }), qrContainer)
@@ -315,21 +315,62 @@ try {
     await new Promise(resolve => setTimeout(resolve, 20))
     clickButton('panel.actions.biliLogin')
     await new Promise(resolve => setTimeout(resolve, 20))
-    for (const status of ['waiting', 'scanning', 'confirming', 'unknown', terminal]) {
+    for (const status of ['waiting', 'scanning', 'confirming', terminal]) {
       qrStatus = status
       qrCalls.length = 0
-      clickButton('panel.actions.biliLoginCheck')
+      clickButton('panel.actions.biliQrCheck')
       await new Promise(resolve => setTimeout(resolve, 20))
-      assert.deepEqual(qrCalls, ['bili_login_check'], 'only an active QR flow polls its result')
+      assert.deepEqual(qrCalls, ['bili_login_check'], 'QR confirmation polls bili_login_check')
       assert.equal(!!qrContainer.querySelector('[aria-label="panel.auth.refreshHint"]'), status !== terminal,
-        'pending QR results preserve the displayed code; terminal results remove it')
+        'pending QR results preserve the displayed code; terminal/unknown results remove it')
     }
     qrCalls.length = 0
     clickButton('panel.actions.biliLoginCheck')
     await new Promise(resolve => setTimeout(resolve, 20))
-    assert.deepEqual(qrCalls, ['bili_login_status'], 'a finished or lost QR session returns to credential checks')
+    assert.deepEqual(qrCalls, ['bili_login_status'], 'status check always calls bili_login_status')
     kit.render(null, qrContainer)
     qrContainer.remove()
+  }
+
+  // Active live session must keep read-only Bilibili status refresh clickable while locking QR login,
+  // and opening the account dialog must recover from an initial unverified/failed status check.
+  {
+    const liveAuthContainer = window.document.createElement('main')
+    window.document.body.append(liveAuthContainer)
+    const liveAuthCalls = []
+    let statusAttempt = 0
+    kit.render(kit.h(window.__Panel, {
+      state: {
+        config: { live_platform: 'bilibili', live_room_ref: '1234', live_enabled: true },
+        live_connection: { connected: true, listening: true, state: 'connected' },
+      },
+      t: key => key,
+      api: { refresh: async () => {}, call: async action => {
+        liveAuthCalls.push(action)
+        if (action === 'bili_login_status') {
+          statusAttempt += 1
+          if (statusAttempt === 1) return { logged_in: false, auth_state: 'unverified', uid: '42', message: 'timeout' }
+          return { logged_in: true, auth_state: 'authenticated', uid: '42', username: 'live viewer' }
+        }
+        return {}
+      } },
+    }), liveAuthContainer)
+    await new Promise(resolve => setTimeout(resolve, 30))
+    assert.match(liveAuthContainer.textContent, /panel\.auth\.unverified/)
+    liveAuthCalls.length = 0
+    clickButton('panel.console.manage')
+    await new Promise(resolve => setTimeout(resolve, 30))
+    assert.deepEqual(liveAuthCalls, ['bili_login_status'], 'opening account modal retries unverified status')
+    assert.match(liveAuthContainer.textContent, /live viewer/)
+    const checkBtn = [...liveAuthContainer.querySelectorAll('button')].find(btn => btn.textContent.trim() === 'panel.actions.biliLoginCheck')
+    assert.ok(checkBtn)
+    assert.equal(checkBtn.disabled, false, 'read-only status refresh stays enabled during active live listening')
+    liveAuthCalls.length = 0
+    checkBtn.click()
+    await new Promise(resolve => setTimeout(resolve, 30))
+    assert.deepEqual(liveAuthCalls, ['bili_login_status'])
+    kit.render(null, liveAuthContainer)
+    liveAuthContainer.remove()
   }
 
   const panelContainer = window.document.createElement('main')

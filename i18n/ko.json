@@ -121,7 +121,7 @@
   "panel.auth.title": "Bilibili 로그인",
   "panel.auth.loggedIn": "로그인됨",
   "panel.auth.loggedOut": "로그인 안 됨",
-  "panel.auth.scanHint": "Bilibili 앱으로 스캔 후 로그인 확인을 누르세요",
+  "panel.auth.scanHint": "Bilibili 앱으로 스캔한 뒤 「QR 스캔 확인」을 눌러 주세요",
   "panel.auth.refreshHint": "QR 코드를 클릭하면 새로 고침",
   "panel.auth.loginDone": "로그인 성공",
   "panel.auth.logoutDone": "로그아웃됨",
@@ -905,5 +905,9 @@
   "panel.interaction.module.danmakuFilter.prefixes": "제외할 접두사 (한 줄에 하나)",
   "panel.interaction.module.danmakuFilter.hint": "앞쪽 공백을 제거한 시작 부분만 대소문자를 구분해 비교합니다. 접두사와 채팅 안의 연속 공백은 공백 하나로 통일합니다. 최대 32개, 항목당 64자입니다. 비워 두면 필터링하지 않습니다. 편집 후 저장하세요.",
   "panel.interaction.module.danmakuFilter.reset": "기본 접두사 복원",
-  "panel.interaction.module.danmakuFilter.invalid": "접두사 목록이 너무 깁니다. 최대 32개, 항목당 64자 이내로 입력하세요."
+  "panel.interaction.module.danmakuFilter.invalid": "접두사 목록이 너무 깁니다. 최대 32개, 항목당 64자 이내로 입력하세요.",
+  "panel.auth.checking": "로그인 상태 확인 중...",
+  "panel.auth.unverified": "로그인 상태를 확인하지 못했습니다. 로그인 확인을 눌러 다시 시도하세요",
+  "panel.auth.checkFailed": "로그인 상태 확인에 실패했습니다. 로그인 확인을 눌러 다시 시도하세요",
+  "panel.actions.biliQrCheck": "QR 스캔 확인"
 }
