@@ -1386,13 +1386,13 @@ def test_compat_panel_mirrors_accessible_qr_and_result_tones() -> None:
     helpers = (root / "ui" / "panel_helpers.ts").read_text(encoding="utf-8")
     compat = (root / "ui" / "panel_compat.tsx").read_text(encoding="utf-8")
 
-    assert '<button\n                  type="button"\n                  disabled={disabled}\n                  onClick={onLogin}' in components
+    assert '<button\n                  type="button"\n                  disabled={loginDisabled}\n                  onClick={onLogin}' in components
     assert 'aria-label={t("panel.auth.refreshHint")}' in components
     assert 'recentResultTone(String(row.status || ""))' in sections
     for source in (helpers, compat):
         assert 'if (status === "failed") return "danger"' in source
         assert 'if (status === "skipped") return "warning"' in source
-    assert '<button\n                  type="button"\n                  disabled={disabled}\n                  onClick={onLogin}' in compat
+    assert '<button\n                  type="button"\n                  disabled={loginDisabled}\n                  onClick={onLogin}' in compat
     assert 'recentResultTone(String(row.status || ""))' in compat
 
 
