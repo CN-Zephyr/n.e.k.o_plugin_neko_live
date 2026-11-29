@@ -121,7 +121,7 @@
   "panel.auth.title": "Bilibili ログイン",
   "panel.auth.loggedIn": "ログイン済み",
   "panel.auth.loggedOut": "未ログイン",
-  "panel.auth.scanHint": "Bilibili アプリでスキャンし、ログイン確認を押してください",
+  "panel.auth.scanHint": "Bilibili アプリでスキャン後、「QRスキャンを確認」をクリックしてください",
   "panel.auth.refreshHint": "QRコードをクリックで更新",
   "panel.auth.loginDone": "ログイン成功",
   "panel.auth.logoutDone": "ログアウトしました",
@@ -905,5 +905,9 @@
   "panel.interaction.module.danmakuFilter.prefixes": "除外する接頭辞（1行に1つ）",
   "panel.interaction.module.danmakuFilter.hint": "先頭の空白を除いた行頭のみ、大文字と小文字を区別して照合します。接頭辞とチャット内の連続する空白は1つのスペースに統一します。最大32件、各64文字。空欄なら除外しません。編集後に保存してください。",
   "panel.interaction.module.danmakuFilter.reset": "既定の接頭辞に戻す",
-  "panel.interaction.module.danmakuFilter.invalid": "接頭辞リストが長すぎます。32件以内、各64文字以内にしてください。"
+  "panel.interaction.module.danmakuFilter.invalid": "接頭辞リストが長すぎます。32件以内、各64文字以内にしてください。",
+  "panel.auth.checking": "ログイン状態を確認中...",
+  "panel.auth.unverified": "ログイン状態を確認できませんでした。「ログイン確認」で再試行してください",
+  "panel.auth.checkFailed": "ログイン状態の確認に失敗しました。「ログイン確認」で再試行してください",
+  "panel.actions.biliQrCheck": "QRスキャンを確認"
 }

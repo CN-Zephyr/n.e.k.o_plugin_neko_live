@@ -121,7 +121,7 @@
   "panel.auth.title": "Bilibili Login",
   "panel.auth.loggedIn": "Logged in",
   "panel.auth.loggedOut": "Not logged in",
-  "panel.auth.scanHint": "Scan with the Bilibili app, then tap Check Login",
+  "panel.auth.scanHint": "Scan with the Bilibili app, then click Confirm QR Scan",
   "panel.auth.refreshHint": "Click the QR code to refresh",
   "panel.auth.loginDone": "Login successful",
   "panel.auth.logoutDone": "Logged out",
@@ -905,5 +905,9 @@
   "panel.interaction.module.danmakuFilter.prefixes": "Ignored prefixes (one per line)",
   "panel.interaction.module.danmakuFilter.hint": "Matches only the start after leading whitespace, case-sensitive. Repeated whitespace in prefixes and chat is folded to one space. Up to 32 prefixes, 64 characters each. An empty list filters nothing. Save after editing.",
   "panel.interaction.module.danmakuFilter.reset": "Restore default prefixes",
-  "panel.interaction.module.danmakuFilter.invalid": "The prefix list is too long. Use at most 32 prefixes of up to 64 characters each."
+  "panel.interaction.module.danmakuFilter.invalid": "The prefix list is too long. Use at most 32 prefixes of up to 64 characters each.",
+  "panel.auth.checking": "Checking login status...",
+  "panel.auth.unverified": "Login status unverified; click Check Login to retry",
+  "panel.auth.checkFailed": "Failed to check login status; click Check Login to retry",
+  "panel.actions.biliQrCheck": "Confirm QR Scan"
 }

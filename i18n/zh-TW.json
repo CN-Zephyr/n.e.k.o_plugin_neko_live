@@ -121,7 +121,7 @@
   "panel.auth.title": "B站登入",
   "panel.auth.loggedIn": "已登入",
   "panel.auth.loggedOut": "未登入",
-  "panel.auth.scanHint": "用 B站 App 掃碼，掃完點「檢查登入」",
+  "panel.auth.scanHint": "用 B站 App 掃碼，掃完點「確認掃碼結果」",
   "panel.auth.refreshHint": "點擊二維碼可刷新",
   "panel.auth.loginDone": "登入成功",
   "panel.auth.logoutDone": "已退出登入",
@@ -905,5 +905,9 @@
   "panel.interaction.module.danmakuFilter.prefixes": "屏蔽前綴（每行一個）",
   "panel.interaction.module.danmakuFilter.hint": "僅比對去除開頭空白後的前綴，區分大小寫。前綴與彈幕內的連續空白統一為一個空格。最多32項，每項64個字元；留空不屏蔽。編輯後請儲存。",
   "panel.interaction.module.danmakuFilter.reset": "恢復預設前綴",
-  "panel.interaction.module.danmakuFilter.invalid": "前綴清單過長，請縮短後重試（最多32項，每項64個字元）。"
+  "panel.interaction.module.danmakuFilter.invalid": "前綴清單過長，請縮短後重試（最多32項，每項64個字元）。",
+  "panel.auth.checking": "正在檢查登入狀態...",
+  "panel.auth.unverified": "登入狀態暫未驗證，請點擊「檢查登入」重試",
+  "panel.auth.checkFailed": "檢查登入狀態失敗，請點擊「檢查登入」重試",
+  "panel.actions.biliQrCheck": "確認掃碼結果"
 }

@@ -21,8 +21,8 @@ CredentialDeleter = Callable[[], Awaitable[list[str]]]
 # Hosted UI 默认 30s 超时。资料接口和 passport 扫码接口近年常被风控拖住，
 # 没有上限时点「扫码登录」会空等一整段超时才出码。
 _PROFILE_FETCH_TIMEOUT_SECONDS = 3.0
-_CREDENTIAL_VALIDITY_TIMEOUT_SECONDS = 2.0
-_EXISTING_LOGIN_CHECK_TIMEOUT_SECONDS = 4.0
+_CREDENTIAL_VALIDITY_TIMEOUT_SECONDS = 5.0
+_EXISTING_LOGIN_CHECK_TIMEOUT_SECONDS = 6.0
 _QR_GENERATE_TIMEOUT_SECONDS = 8.0
 _QR_POLL_TIMEOUT_SECONDS = 8.0
 
@@ -73,6 +73,7 @@ class BiliAuthService:
     def _no_session() -> Dict[str, Any]:
         return {
             "status": "no_session",
+            "qr_active": False,
             "message": "没有进行中的登录，请先调用 bili_login 生成二维码",
         }
 
@@ -82,6 +83,9 @@ class BiliAuthService:
             return None
         return {
             "status": "already_logged_in",
+            "logged_in": True,
+            "auth_state": "authenticated",
+            "qr_active": False,
             "message": "已登录B站，无需重复登录" if status.get("username") else "B站凭据有效；账号资料暂不可用。",
             "uid": status.get("uid", ""),
             "username": status.get("username", ""),
@@ -127,6 +131,7 @@ class BiliAuthService:
         qr_url = str(getattr(session, "qr_link", "") or getattr(session, "qrcode_url", "") or "")
         return {
             "status": "qrcode_ready",
+            "qr_active": True,
             "message": "请用B站App扫描二维码登录（180秒内有效）",
             "qrcode_image": f"data:image/png;base64,{img_base64}",
             "qrcode_terminal": terminal_qr,
@@ -156,29 +161,45 @@ class BiliAuthService:
             return self._no_session()
         none_state = getattr(QrCodeLoginEvents, "NONE", None)
         if none_state is not None and state == none_state:
-            return {"status": "waiting", "message": "等待扫码...", "next_step": "请用B站App扫描二维码"}
+            return {
+                "status": "waiting",
+                "qr_active": True,
+                "message": "等待扫码...",
+                "next_step": "请用B站App扫描二维码",
+            }
         # 防误报：刚生成二维码时 check_state() 可能立刻返回 SCAN
         #（bilibili_api 某些版本中 SCAN 枚举值为 0，与"无事件"混淆）
         if state == QrCodeLoginEvents.SCAN and time.time() - self._login_generated_at < 1.0:
-            return {"status": "waiting", "message": "等待扫码...", "next_step": "请用B站App扫描二维码"}
+            return {
+                "status": "waiting",
+                "qr_active": True,
+                "message": "等待扫码...",
+                "next_step": "请用B站App扫描二维码",
+            }
         if state == QrCodeLoginEvents.SCAN:
             return {
                 "status": "scanning",
+                "qr_active": True,
                 "message": "已扫码，等待用户在手机上确认...",
                 "next_step": "请等待3秒后再次调用 bili_login_check",
             }
         if state == QrCodeLoginEvents.CONF:
             return {
                 "status": "confirming",
+                "qr_active": True,
                 "message": "用户已确认，正在处理...",
                 "next_step": "请等待2秒后再次调用 bili_login_check",
             }
         if state == QrCodeLoginEvents.TIMEOUT:
             self.clear_qr_session()
-            return {"status": "timeout", "message": "二维码已过期，请重新调用 bili_login 生成新二维码"}
+            return {
+                "status": "timeout",
+                "qr_active": False,
+                "message": "二维码已过期，请重新调用 bili_login 生成新二维码",
+            }
         if state == QrCodeLoginEvents.DONE:
             return await self._complete_login(session)
-        return {"status": "unknown", "message": f"未知状态: {state}"}
+        return {"status": "unknown", "qr_active": False, "message": f"未知状态: {state}"}
 
     async def _complete_login(self, session: Any) -> Dict[str, Any]:
         async with self._credential_mutation_lock:
@@ -218,6 +239,9 @@ class BiliAuthService:
             return self._no_session()
         return {
             "status": "done",
+            "logged_in": True,
+            "auth_state": "authenticated",
+            "qr_active": False,
             "message": "登录成功！凭据已加密保存，现在可以使用所有B站功能了",
             "uid": payload["DedeUserID"],
             "username": username,
@@ -228,10 +252,32 @@ class BiliAuthService:
         generation = self._login_generation
         credential = await self._credential_provider()
         if not credential:
-            return {"logged_in": False, "message": "未登录，请调用 bili_login 进行扫码登录"}
+            return {
+                "logged_in": False,
+                "auth_state": "unauthenticated",
+                "message": "尚未登录 B 站，请点击「扫码登录」",
+            }
         uid = str(getattr(credential, "dedeuserid", "") or "")
-        if not await self._credential_is_valid(credential):
-            return {"logged_in": False, "message": "credential could not be verified; please login again"}
+        validity = await self._credential_validity_state(credential)
+        if generation != self._login_generation:
+            return {
+                "logged_in": False,
+                "auth_state": "unverified",
+                "message": "credential validation was superseded",
+            }
+        if validity == "invalid":
+            return {
+                "logged_in": False,
+                "auth_state": "unauthenticated",
+                "message": "credential could not be verified; please login again",
+            }
+        if validity == "unverified":
+            return {
+                "logged_in": False,
+                "auth_state": "unverified",
+                "uid": uid,
+                "message": "credential verification temporarily unavailable; please retry",
+            }
         try:
             info = await self._fetch_user_info(int(uid or 0), credential)
             username = info.get("name", "")
@@ -240,8 +286,18 @@ class BiliAuthService:
             username = ""
             message = "credential valid; account profile temporarily unavailable"
         if generation != self._login_generation:
-            return {"logged_in": False, "message": "credential validation was superseded"}
-        return {"logged_in": True, "uid": uid, "username": username, "message": message}
+            return {
+                "logged_in": False,
+                "auth_state": "unverified",
+                "message": "credential validation was superseded",
+            }
+        return {
+            "logged_in": True,
+            "auth_state": "authenticated",
+            "uid": uid,
+            "username": username,
+            "message": message,
+        }
 
     @staticmethod
     async def _fetch_user_info(uid: int, credential: object) -> Dict[str, Any]:
@@ -254,16 +310,19 @@ class BiliAuthService:
         return info if isinstance(info, dict) else {}
 
     @staticmethod
-    async def _credential_is_valid(credential: object) -> bool:
+    async def _credential_validity_state(credential: object) -> str:
         checker = getattr(credential, "check_valid", None)
         if not callable(checker):
-            return False
+            return "invalid"
         try:
-            return await asyncio.wait_for(
+            valid = await asyncio.wait_for(
                 checker(),
                 timeout=_CREDENTIAL_VALIDITY_TIMEOUT_SECONDS,
-            ) is True
-        except TimeoutError:
-            return False
-        except Exception:
-            return False
+            )
+        except (TimeoutError, Exception):
+            return "unverified"
+        return "valid" if valid is True else "invalid"
+
+    @classmethod
+    async def _credential_is_valid(cls, credential: object) -> bool:
+        return await cls._credential_validity_state(credential) == "valid"
