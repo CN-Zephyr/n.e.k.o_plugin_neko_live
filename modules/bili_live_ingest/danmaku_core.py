@@ -651,7 +651,8 @@ class DanmakuListener:
                         "uid": inner.get("uid", 0),
                         "nickname": inner.get("uname", ""),
                         "danmaku_text": f"gift {inner.get('giftName', 'gift')}",
-                        "gift_name": inner.get("giftName", "gift"),
+                        "gift_id": inner.get("giftId", 0),
+                        "gift_name": inner.get("giftName") or "",
                         "gift_count": inner.get("num", 1),
                         "gift_value": inner.get("total_coin", 0),
                         "gift_coin_type": inner.get("coin_type", ""),
@@ -660,7 +661,8 @@ class DanmakuListener:
                 await self._emit("on_gift", {
                     "user_name": inner.get("uname", "未知"),
                     "user_id": inner.get("uid", 0),
-                    "gift_name": inner.get("giftName", "未知礼物"),
+                    "gift_id": inner.get("giftId", 0),
+                    "gift_name": inner.get("giftName") or "",
                     "num": inner.get("num", 1),
                     "coin_type": inner.get("coin_type", "silver"),
                     "total_coin": inner.get("total_coin", 0),
@@ -933,7 +935,7 @@ class DanmakuListener:
         count = DanmakuListener._first_int(inner, gift_info, keys=("num", "gift_num", "giftNum", "combo_num", "comboNum")) or 1
         value = DanmakuListener._first_int(inner, gift_info, keys=("total_coin", "totalCoin", "price", "coin", "gold")) or 0
         room_id = DanmakuListener._first_int(inner, data, keys=("room_id", "roomId", "roomid")) or 0
-        return {
+        payload = {
             "uid": uid,
             "nickname": nickname,
             "danmaku_text": f"gift {gift_name}",
@@ -943,6 +945,10 @@ class DanmakuListener:
             "room_id": room_id,
             "raw_cmd": "USER_TOAST_MSG",
         }
+        gift_id = DanmakuListener._first_int(gift_info, inner, keys=("gift_id", "giftId"))
+        if gift_id:
+            payload["gift_id"] = gift_id
+        return payload
 
     @staticmethod
     def _looks_like_fans_medal_text(text: str) -> bool:

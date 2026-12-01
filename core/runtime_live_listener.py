@@ -30,6 +30,18 @@ def is_current_live_listener_operation(runtime: Any, operation_id: int) -> bool:
     return int(getattr(runtime, "_live_listener_operation_id", 0) or 0) == operation_id
 
 
+async def bili_listener_auth_state(runtime: Any) -> str:
+    try:
+        status = await runtime.bili_login_status()
+    except Exception:
+        return "unverified"
+    if not isinstance(status, dict) or status.get("auth_state") == "unverified":
+        return "unverified"
+    if status.get("logged_in") is True and runtime.bili_credential is not None:
+        return "authenticated"
+    return "unauthenticated"
+
+
 def _disable_recent_chat_tool(runtime: Any) -> None:
     """Keep recent chat out of the model tool loop during live sessions."""
 
@@ -117,22 +129,21 @@ async def reconcile_live_listener_after_config(
         release_live_target_if_scene_restored(runtime)
         return
     if platform == "bilibili":
-        try:
-            login_status = await runtime.bili_login_status()
-        except Exception:
-            login_status = {}
+        auth_state = await bili_listener_auth_state(runtime)
         if not is_current_live_listener_operation(runtime, operation_id):
             return
-        if not isinstance(login_status, dict) or login_status.get("logged_in") is not True:
+        if auth_state != "authenticated":
+            unverified = auth_state == "unverified"
             runtime.config.live_enabled = False
-            runtime.live_connection_state = "auth_required"
+            runtime.live_connection_state = "disconnected" if unverified else "auth_required"
             runtime.live_connection_auth_mode = "unknown"
             runtime.safety_guard.set_connected(False)
             await runtime.restore_instructions(force=True)
             release_live_target_if_scene_restored(runtime)
             runtime.audit.record(
-                "live_reconnect_auth_required",
-                "Bilibili login required before reconnecting after config change",
+                "live_reconnect_auth_unverified" if unverified else "live_reconnect_auth_required",
+                "Bilibili account verification unavailable; retry connection" if unverified
+                else "Bilibili login required before reconnecting after config change",
                 level="warning",
                 detail={"platform": platform, "room_ref": room_ref},
             )
@@ -442,7 +453,7 @@ async def refresh_live_room_context(runtime: Any, room_ref: str) -> dict[str, An
         minimal_context["room_id"] = room_id
     runtime.live_room_context = minimal_context
     try:
-        status = await runtime.live_provider.lookup_room_status(room_ref)
+        status = await runtime.live_provider.lookup_room_status(room_ref, for_connect=True)
     except Exception as exc:
         if not _owns_live_room_context_target(runtime, platform, room_ref):
             return runtime.live_room_context
@@ -453,7 +464,7 @@ async def refresh_live_room_context(runtime: Any, room_ref: str) -> dict[str, An
             detail={"platform": platform, "room_ref": str(room_ref or "")[:120]},
         )
         return runtime.live_room_context
-    if not _owns_live_room_context_target(runtime, platform, room_ref):
+    if runtime.live_room_context is not minimal_context or not _owns_live_room_context_target(runtime, platform, room_ref):
         return runtime.live_room_context
     if not getattr(status, "ok", False):
         runtime.audit.record(

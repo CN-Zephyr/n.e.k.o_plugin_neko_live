@@ -303,6 +303,7 @@ async def test_room_switch_refreshes_context_before_syncing_instructions(
     runtime: LiveRuntime,
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
+    runtime.bili_credential = object()
     runtime.config.live_room_id = 123
     runtime.config.live_room_ref = "123"
     runtime.config.live_enabled = True
@@ -316,7 +317,7 @@ async def test_room_switch_refreshes_context_before_syncing_instructions(
     }
     assert await start_live_listener(runtime, 123) is True
 
-    async def lookup_room_status(room_id: int) -> LiveRoomStatus:
+    async def lookup_room_status(room_id: int, *, for_connect: bool) -> LiveRoomStatus:
         assert room_id == 456
         return LiveRoomStatus(
             room_id=456,
@@ -351,13 +352,38 @@ async def test_room_switch_refreshes_context_before_syncing_instructions(
 
 
 @pytest.mark.asyncio
+async def test_slow_bili_preview_cannot_overwrite_same_room_number_on_another_platform(runtime, monkeypatch):
+    runtime.config.live_platform = "bilibili"
+    runtime.config.live_room_ref = "123"
+    started, release = asyncio.Event(), asyncio.Event()
+
+    async def old_preview(room_ref):
+        started.set()
+        await release.wait()
+        return LiveRoomStatus(room_id=123, ok=True, live_status="offline")
+
+    monkeypatch.setattr(runtime.live_provider, "lookup_room_status", old_preview)
+    task = asyncio.create_task(runtime.lookup_live_room("123"))
+    try:
+        await asyncio.wait_for(started.wait(), timeout=2)
+        runtime.config.live_platform = "douyin"
+        current = {"platform": "douyin", "room_ref": "123", "live_status": "live"}
+        runtime.live_room_context = current
+    finally:
+        release.set()
+        result = await task
+    assert result["platform"] == "bilibili"
+    assert runtime.live_room_context is current
+
+
+@pytest.mark.asyncio
 async def test_stale_room_context_lookup_cannot_overwrite_new_target(
     runtime: LiveRuntime,
 ) -> None:
     old_lookup_started = asyncio.Event()
     release_old_lookup = asyncio.Event()
 
-    async def lookup_room_status(room_ref: str) -> LiveRoomStatus:
+    async def lookup_room_status(room_ref: str, *, for_connect: bool) -> LiveRoomStatus:
         if str(room_ref) == "123":
             old_lookup_started.set()
             await release_old_lookup.wait()
@@ -402,7 +428,7 @@ async def test_stale_room_context_refresh_does_not_clear_current_context(
 ) -> None:
     lookup_calls: list[str] = []
 
-    async def lookup_room_status(room_ref: str) -> LiveRoomStatus:
+    async def lookup_room_status(room_ref: str, *, for_connect: bool) -> LiveRoomStatus:
         lookup_calls.append(str(room_ref))
         return LiveRoomStatus(room_id=int(room_ref), ok=True, title="unexpected")
 

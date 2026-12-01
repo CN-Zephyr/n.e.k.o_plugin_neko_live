@@ -436,7 +436,7 @@ def test_bili_lightweight_and_rich_gift_callbacks_dedupe_same_event():
             text="gift Small Heart",
             room_id=100,
             guard_level=0,
-            gift=SimpleNamespace(gift_name="Small Heart", num=3, total_coin=900),
+            gift=SimpleNamespace(gift_id=42, gift_name="Small Heart", num=3, total_coin=900),
         ),
     )
 
@@ -515,7 +515,7 @@ async def test_bili_allowlisted_user_toast_gift_routes_to_gift_event():
                 "uid": 42,
                 "uname": "GiftUser",
                 "toast_msg": "GiftUser 赠送 1 个 粉丝团灯牌",
-                "gift_info": {"gift_name": "粉丝团灯牌", "num": 1, "price": 0},
+                "gift_info": {"gift_id": 42, "gift_name": "粉丝团灯牌", "num": 1, "price": 0},
             },
         },
     )
@@ -527,6 +527,7 @@ async def test_bili_allowlisted_user_toast_gift_routes_to_gift_event():
                 "uid": 42,
                 "nickname": "GiftUser",
                 "danmaku_text": "gift 粉丝团灯牌",
+                "gift_id": 42,
                 "gift_name": "粉丝团灯牌",
                 "gift_count": 1,
                 "gift_value": 0,

@@ -588,14 +588,15 @@ class BiliLiveIngestModule(BaseModule):
                 or ""
             )
             return "|".join(part.strip()[:80] for part in (live_event.type, command, uid, text))
+        gift_name = payload.get("gift_name") or payload.get("giftName") or getattr(gift, "gift_name", "")
+        gift_id = payload.get("gift_id") or getattr(gift, "gift_id", 0)
         parts = [
             live_event.type,
             command,
             uid,
             str(
-                payload.get("gift_name")
-                or payload.get("giftName")
-                or getattr(gift, "gift_name", "")
+                gift_name
+                or (f"#{gift_id}" if gift_id else "")
                 or payload.get("danmaku_text")
                 or payload.get("text")
                 or ""
@@ -645,6 +646,7 @@ class BiliLiveIngestModule(BaseModule):
         if self._room_id > 0:
             context["room_ref"] = str(self._room_id)
             context["room_id"] = self._room_id
+            self._room_status_cache.pop(self._room_id, None)
         context["live_status"] = live_status
         self.ctx.live_room_context = context
 
@@ -685,11 +687,17 @@ class BiliLiveIngestModule(BaseModule):
             raw=_public_normalized_raw(payload),
         )
 
-    async def lookup_room_status(self, room_id: int) -> LiveRoomStatus:
+    async def lookup_room_status(self, room_id: int, *, for_connect: bool = False) -> LiveRoomStatus:
         if room_id <= 0:
             return LiveRoomStatus(room_id=0, ok=False, message="room_id must be positive")
+        started = time.monotonic()
+        cached = self._room_status_cache.get(room_id)
+        if cached and started - cached[1] < self._room_status_ttl:
+            if not for_connect or cached[0].live_status == "live":
+                return cached[0]
+            self._room_status_cache.pop(room_id, None)
         try:
-            return await asyncio.wait_for(
+            status = await asyncio.wait_for(
                 asyncio.to_thread(self._lookup_room_status_sync, room_id),
                 timeout=_LOOKUP_TOTAL_TIMEOUT_SECONDS,
             )
@@ -701,6 +709,11 @@ class BiliLiveIngestModule(BaseModule):
                 ok=False,
                 message=f"live room lookup failed: {type(exc).__name__}",
             )
+        # 只让仍在等待的调用更新缓存，已取消的工作线程和较早的查询不能覆盖新结果。
+        latest = self._room_status_cache.get(room_id)
+        if status.ok and (latest is None or latest[1] <= started):
+            self._room_status_cache[room_id] = (status, started)
+        return status
 
     # 反 -352：lookup 走的 getInfoByRoom（HTTP）补上临时 buvid3 + 浏览器 headers。
     # getInfoByRoom 不需要 WBI 签名（弹幕 WS 的 _get_real_room_id 调它也没签）。
@@ -760,10 +773,6 @@ class BiliLiveIngestModule(BaseModule):
         return "; ".join(parts)
 
     def _lookup_room_status_sync(self, room_id: int) -> LiveRoomStatus:
-        now = time.time()
-        cached = self._room_status_cache.get(room_id)
-        if cached and (now - cached[1]) < self._room_status_ttl:
-            return cached[0]
         login_cookie = self._credential_cookie()
         if login_cookie:
             # 登录态 cookie 已经覆盖 buvid3；再打首页或用同一 cookie 重试只会空耗超时。
@@ -773,8 +782,6 @@ class BiliLiveIngestModule(BaseModule):
             if code == -352:
                 # 风控：刷新 buvid3 再试一次（只重试一次，别硬刷加重风控）
                 status, _code = self._do_room_lookup(room_id, self._get_buvid3(force=True))
-        if status.ok:
-            self._room_status_cache[room_id] = (status, now)
         return status
 
     def _do_room_lookup(self, room_id: int, buvid3: str) -> "tuple[LiveRoomStatus, int]":

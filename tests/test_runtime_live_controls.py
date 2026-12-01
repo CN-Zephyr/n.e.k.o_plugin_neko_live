@@ -169,7 +169,7 @@ class FakeIngest:
             self.stopped += 1
         self.room_id = 0
 
-    async def lookup_room_status(self, room_id: int) -> LiveRoomStatus:
+    async def lookup_room_status(self, room_id: int, *, for_connect: bool = False) -> LiveRoomStatus:
         return LiveRoomStatus(
             room_id=room_id,
             ok=self.lookup_status.ok,
@@ -283,6 +283,76 @@ async def test_lookup_live_room_caches_public_room_title(runtime: LiveRuntime) -
     assert snapshot["title"] == "战雷陆战练车：今晚只打轻松局"
     assert snapshot["anchor_name"] == "水水"
     assert snapshot["live_status"] == "live"
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("preview_status", "connect_status", "expire_preview", "expected_queries"),
+    [
+        ("offline", "live", False, 2),
+        ("offline", "offline", False, 2),
+        ("live", "live", False, 1),
+        ("live", "offline", True, 2),
+    ],
+)
+async def test_connect_uses_current_bili_room_status_for_danmaku(
+    runtime, monkeypatch, preview_status, connect_status, expire_preview, expected_queries,
+):
+    await runtime.set_live_room(123)
+    runtime.config.dry_run = False
+    # Exercise the actual Bilibili lookup cache while keeping the socket and HTTP offline.
+    lookup = BiliLiveIngestModule()
+    lookup.ctx = runtime
+    runtime.bili_credential = SimpleNamespace(sessdata="fixture")
+    queries = []
+    platform_status = preview_status
+
+    def get_room_info(room_id, buvid3):
+        queries.append(room_id)
+        return LiveRoomStatus(room_id=room_id, ok=True, live_status=platform_status), 0
+
+    monkeypatch.setattr(lookup, "_do_room_lookup", get_room_info)
+    monkeypatch.setattr(runtime.bili_live_ingest, "lookup_room_status", lookup.lookup_room_status)
+    assert (await runtime.lookup_live_room(123))["live_status"] == preview_status
+    assert (await runtime.lookup_live_room(123))["live_status"] == preview_status
+    assert queries == [123]
+    if expire_preview:
+        lookup._room_status_ttl = 0
+    platform_status = connect_status
+
+    connected = await runtime.connect_live_room(123)
+    assert connected["connected"] is True
+    assert connected["live_status"] == connect_status
+    event = ViewerEvent(uid="42", nickname="viewer", danmaku_text="hello", source="live_danmaku")
+    decision = runtime.pipeline._live_status_gate_decision(event)
+    if connect_status == "live":
+        assert decision is None
+    else:
+        assert decision.reason == "live_status.live_room_offline"
+    await runtime.connect_live_room(123)
+    assert queries == [123] * expected_queries
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("failure", ["error", "timeout"])
+async def test_failed_preflight_recheck_leaves_room_status_unknown(runtime, monkeypatch, failure):
+    from plugin.plugins.neko_live.core import runtime_live_controls as controls
+
+    await runtime.set_live_room(123)
+    runtime.bili_live_ingest.lookup_status.live_status = "offline"
+    assert (await runtime.lookup_live_room(123))["live_status"] == "offline"
+
+    async def unavailable(_room, *, for_connect):
+        assert for_connect
+        if failure == "timeout":
+            await asyncio.Event().wait()
+        raise OSError("simulated lookup failure")
+
+    monkeypatch.setattr(controls, "_CONNECT_ROOM_CONTEXT_TIMEOUT_SECONDS", 0.05)
+    monkeypatch.setattr(runtime.bili_live_ingest, "lookup_room_status", unavailable)
+    snapshot = await runtime.connect_live_room(123)
+    assert snapshot["connected"] is True
+    assert snapshot["live_status"] == "unknown"
 
 
 @pytest.mark.asyncio
@@ -512,10 +582,11 @@ async def test_connect_live_room_fails_closed_when_login_status_cannot_be_verifi
     runtime.config.live_room_id = 123
     runtime.bili_auth = FakeBiliAuth(error=RuntimeError("credential store unavailable"))
 
-    with pytest.raises(ValueError, match="Bilibili login is required"):
+    with pytest.raises(ValueError, match="verification temporarily unavailable"):
         await runtime.connect_live_room()
 
-    assert runtime.live_connection_snapshot()["state"] == "auth_required"
+    assert runtime.live_connection_snapshot()["state"] == "disconnected"
+    assert not runtime.bili_live_ingest.started
 
 
 @pytest.mark.asyncio
@@ -2883,6 +2954,27 @@ async def test_live_state_paused_and_blocked_take_priority(runtime: LiveRuntime)
     blocked_state = await runtime.dashboard_state()
     assert blocked_state["live_state"]["state"] == "blocked"
     assert blocked_state["live_state"]["idle_hosting_candidate"] is False
+
+
+@pytest.mark.asyncio
+async def test_resume_after_automatic_stop_keeps_room_connected(runtime: LiveRuntime) -> None:
+    runtime.config.live_room_id = 123
+    runtime.config.live_enabled = True
+    await runtime.bili_live_ingest.start_listening(123)
+    runtime.safety_guard.set_connected(True)
+    for _ in range(runtime.config.safety_output_failure_limit):
+        runtime.safety_guard.record_failure("output", "test output failure")
+
+    blocked = await runtime.dashboard_state()
+    assert blocked["safety"]["status"] == "tripped"
+    assert blocked["live_status"]["can_output"] is False
+
+    runtime.resume()
+
+    recovered = await runtime.dashboard_state()
+    assert recovered["safety"]["status"] == "running"
+    assert recovered["live_status"]["can_output"] is True
+    assert recovered["live_connection"]["connected"] is True
 
 
 def test_resume_refreshes_current_live_session_context_only_when_accepting(

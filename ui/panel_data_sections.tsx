@@ -26,6 +26,7 @@ import {
   interactionRouteTone,
   localizedStatusCode,
   recentResultTone,
+  sessionEventLabel,
   speechExplanationTone,
 } from "./panel_helpers"
 
@@ -428,13 +429,6 @@ function formatDateTime(value: any, locale?: string): string {
   } catch {
     return parsed.toLocaleString()
   }
-}
-
-function sessionEventLabel(t: PanelTranslator, value: any): string {
-  const key = String(value || "unknown")
-  const labelKey = `panel.audience.event.${key === "super_chat" ? "superChat" : key}`
-  const label = t(labelKey)
-  return label && label !== labelKey ? label : t("panel.audience.event.unknown")
 }
 
 function sessionEventTone(value: any): "success" | "warning" | "info" | "default" {

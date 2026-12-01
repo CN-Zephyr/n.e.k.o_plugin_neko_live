@@ -259,6 +259,110 @@ try {
   kit.render(null, douyinContainer)
 
   window.localStorage.setItem('neko-live:onboarding:v2', 'done')
+  for (const liveEnabled of [false, true]) {
+    const target = window.document.createElement('main')
+    window.document.body.append(target)
+    let state = 'disconnected'
+    const connectRequests = []
+    const renderListener = () => kit.render(kit.h(window.__Panel, {
+      state: {
+        config: { live_platform: 'bilibili', live_room_ref: '1234', live_enabled: liveEnabled, live_mode: 'solo_stream' },
+        live_connection: { state, connected: state === 'receiving', listening: state === 'receiving' },
+        safety: { status: state === 'receiving' ? 'running' : 'disconnected' },
+      },
+      t: key => key,
+      api: { refresh: async () => renderListener(), call: async (action, payload) => {
+        if (action === 'bili_login_status') return { logged_in: true }
+        if (action === 'connect_live_room') {
+          connectRequests.push(payload.room_id)
+          state = 'receiving'
+          return { state, connected: true, listening: true }
+        }
+        return {}
+      } },
+    }), target)
+    renderListener()
+    await new Promise(resolve => setTimeout(resolve, 30))
+    assert.equal(findButton('panel.actions.connect').disabled, false, 'a disconnected listener can start with either saved enable flag')
+    clickButton('panel.actions.connect')
+    await new Promise(resolve => setTimeout(resolve, 30))
+    assert.deepEqual(connectRequests, [], 'opening the confirmation must not start the listener')
+    clickButton('panel.console.confirmStart')
+    await new Promise(resolve => setTimeout(resolve, 30))
+    assert.deepEqual(connectRequests, ['1234'])
+    assert.equal(findButton('panel.actions.disconnect').disabled, false)
+    kit.render(null, target)
+    target.remove()
+  }
+  for (const platform of ['twitch', 'douyin']) {
+    const platformContainer = window.document.createElement('main')
+    window.document.body.append(platformContainer)
+    const statusAction = platform === 'twitch' ? 'twitch_login_status' : 'douyin_cookie_status'
+    const actions = []
+    let resolveAccount
+    let resolveBili
+    const renderPlatform = selected => kit.render(kit.h(window.__Panel, {
+      state: {
+        config: { live_platform: selected, live_room_ref: '1234', live_mode: 'co_stream' },
+        modules: [{ id: 'douyin_live_ingest', status: { bridge_available: true } }],
+      },
+      t: key => key,
+      api: { refresh: async () => {}, call: async action => {
+        actions.push(action)
+        if (action === 'bili_login_status') return new Promise(resolve => { resolveBili = resolve })
+        if (action === statusAction) return new Promise(resolve => { resolveAccount = resolve })
+        return {}
+      } },
+    }), platformContainer)
+    // Switching platforms must work even with Bilibili's prior check still pending.
+    if (platform === 'twitch') {
+      renderPlatform('bilibili')
+      await new Promise(resolve => setTimeout(resolve, 30))
+    }
+    renderPlatform(platform)
+    await new Promise(resolve => setTimeout(resolve, 40))
+    assert.equal(actions.filter(action => action === statusAction).length, 1)
+    assert.equal(actions.filter(action => action === 'bili_login_status').length, platform === 'twitch' ? 1 : 0)
+    assert.match(platformContainer.textContent, /panel\.auth\.checking/)
+    assert.doesNotMatch(platformContainer.textContent, /panel\.(auth\.loggedOut|console\.loginRequired|douyinAuth\.cookieMissing|twitchAuth\.notAuthorized)/)
+    assert.equal(findButton('panel.console.preparation.notReady').disabled, true)
+    resolveAccount({ logged_in: true, display_name: 'fixture channel', nickname: 'fixture channel' })
+    await new Promise(resolve => setTimeout(resolve, 30))
+    assert.match(platformContainer.textContent, /fixture channel/)
+    assert.equal(findButton('panel.actions.connect').disabled, false)
+    if (resolveBili) {
+      resolveBili({ logged_in: false })
+      await new Promise(resolve => setTimeout(resolve, 30))
+      assert.equal(findButton('panel.actions.connect').disabled, false)
+    }
+    kit.render(null, platformContainer)
+  }
+  {
+    const recoveryContainer = window.document.createElement('main')
+    window.document.body.append(recoveryContainer)
+    let attempts = 0
+    kit.render(kit.h(window.__Panel, {
+      state: { config: { live_platform: 'twitch', live_room_ref: 'testchannel' } },
+      t: key => key,
+      api: { refresh: async () => {}, call: async action => {
+        if (action === 'twitch_login_status') {
+          if (++attempts === 1) throw new Error('temporary failure')
+          return { logged_in: true, display_name: 'recovered channel' }
+        }
+        return {}
+      } },
+    }), recoveryContainer)
+    await new Promise(resolve => setTimeout(resolve, 30))
+    assert.match(recoveryContainer.textContent, /panel\.auth\.checkFailed/)
+    assert.doesNotMatch(recoveryContainer.textContent, /panel\.twitchAuth\.notAuthorized/)
+    clickButton('panel.console.manage')
+    await new Promise(resolve => setTimeout(resolve, 30))
+    clickButton('panel.actions.biliLoginCheck')
+    await new Promise(resolve => setTimeout(resolve, 30))
+    assert.equal(attempts, 2)
+    assert.match(recoveryContainer.textContent, /recovered channel/)
+    kit.render(null, recoveryContainer)
+  }
   // Replay the account panel with a valid saved credential and a stale QR
   // session. Ordinary status checks must never enter the QR polling API.
   for (const initiallyLoggedIn of [true, false]) {
@@ -332,6 +436,64 @@ try {
     qrContainer.remove()
   }
 
+  {
+    const container = window.document.createElement('main')
+    window.document.body.append(container)
+    let status = { logged_in: false, auth_state: 'unverified', message: 'temporary verification error' }
+    let generation = 0
+    let rejectRefresh
+    const calls = []
+    kit.render(kit.h(window.__Panel, {
+      state: { config: { live_platform: 'bilibili', live_room_ref: '1234' } }, t: key => key,
+      api: { refresh: async () => {}, call: async action => {
+        calls.push(action)
+        if (action === 'bili_login_status') return status
+        if (action === 'bili_login') {
+          if (++generation === 2) return new Promise((_resolve, reject) => { rejectRefresh = reject })
+          return { status: 'qrcode_ready', qrcode_image: inlineJpeg }
+        }
+        return {}
+      } },
+    }), container)
+    const settle = () => new Promise(resolve => setTimeout(resolve, 25))
+    await settle()
+    assert.match(container.textContent, /panel\.auth\.unverified/)
+    assert.doesNotMatch(container.textContent, /panel\.console\.(?:loginRequired|preparation\.login)/)
+    calls.length = 0
+    clickButton('panel.actions.biliLoginCheck')
+    await settle()
+    assert.deepEqual(calls, ['bili_login_status'])
+    clickButton('panel.console.manage')
+    await settle()
+    const qrLogin = findButton('panel.actions.biliLogin')
+    const [retry] = qrLogin.parentElement.querySelectorAll('button')
+    assert.equal(retry.textContent.trim(), 'panel.actions.biliLoginCheck',
+      'status retry precedes optional QR login when verification is temporarily unavailable')
+    assert.doesNotMatch(container.textContent, /panel\.console\.loginPrimaryHint/)
+    assert.ok(!qrLogin.disabled)
+    status = { logged_in: false, auth_state: 'unauthenticated' }
+    retry.click()
+    await settle()
+    assert.match(container.textContent, /panel\.console\.loginPrimaryHint/)
+    clickButton('panel.actions.biliLogin')
+    await settle()
+    const codeSelector = '[aria-label="panel.auth.refreshHint"]'
+    container.querySelector(codeSelector).click()
+    await settle()
+    assert.equal(container.querySelector(codeSelector), null, 'the replaced QR disappears even while refresh is pending')
+    rejectRefresh(new Error('synthetic QR failure'))
+    await settle()
+    assert.equal(container.querySelector(codeSelector), null)
+    assert.doesNotMatch(container.textContent, /panel\.actions\.biliQrCheck/)
+    assert.equal(findButton('panel.actions.biliRegenerateQr').disabled, false)
+    clickButton('panel.actions.biliRegenerateQr')
+    await settle()
+    assert.ok(container.querySelector(codeSelector), 'a subsequent generation recovers the QR')
+    assert.ok(!calls.includes('bili_login_check'), 'retrying generation does not poll the old session')
+    kit.render(null, container)
+    container.remove()
+  }
+
   // Active live session must keep read-only Bilibili status refresh clickable while locking QR login,
   // and opening the account dialog must recover from an initial unverified/failed status check.
   {
@@ -381,8 +543,10 @@ try {
     store_enabled: true, config: { danmaku_filter_enabled: true, danmaku_filter_prefixes: '!\n！' },
     viewer_store: { writable: true, capacity_reasons: ['profile_count', 'file_size'] },
   }
-  kit.render(kit.h(window.__Panel, {
-    state: panelState, t: key => key,
+  const messages = JSON.parse(readFileSync(resolve(root, 'i18n/zh-CN.json'), 'utf8'))
+  const renderInteraction = event => kit.render(kit.h(window.__Panel, {
+    state: { ...panelState, recent_results: [{ event }] },
+    t: key => key.startsWith('panel.audience.event.') ? messages[key] || key : key,
     api: { refresh: async () => {}, call: async (action, payload) => {
       if (action === 'clear_recent_diagnostics') {
         settingsCalls.push(action)
@@ -394,9 +558,22 @@ try {
       return { accepted: true }
     } },
   }), panelContainer)
+  renderInteraction({ nickname: 'TestViewer', event_type: 'entry' })
   await new Promise(resolve => setTimeout(resolve, 30))
   clickButton('panel.tabs.interaction')
   await new Promise(resolve => setTimeout(resolve, 30))
+  assert.ok(panelContainer.textContent.includes('TestViewer · 进场'))
+  for (const [event, expected] of [
+    [{ event_type: 'gift', gift_id: 31036, gift_count: 2 }, 'TestViewer · 礼物 · #31036 ×2'],
+    [{ event_type: 'gift', gift_name: 'Flower', gift_id: 31036, gift_count: 1 }, 'TestViewer · 礼物 · Flower ×1'],
+    [{ event_type: 'danmaku', danmaku_text: 'hello' }, 'TestViewer · 弹幕 · hello'],
+    [{ event_type: 'like' }, 'TestViewer · 点赞'],
+    [{ event_type: 'entry', nickname: '' }, '进场'],
+  ]) {
+    renderInteraction({ nickname: 'TestViewer', ...event })
+    await new Promise(resolve => setTimeout(resolve, 0))
+    assert.ok(panelContainer.textContent.includes(expected), expected)
+  }
   const filterCard = [...panelContainer.querySelectorAll('section.neko-card')].find(card =>
     card.textContent.includes('panel.interaction.module.danmakuFilter.title'))
   assert.ok(filterCard, 'filter settings card must be reachable')
@@ -554,6 +731,48 @@ try {
   assert.equal(lookupCalls[1].avatar_url, 'http://127.0.0.1:48911/private', 'overrides go through explicit backend lookup')
   assert.equal(developerContainer.querySelector('img'), null, 'missing thumbnail must not fall back to a remote identity/profile URL')
   kit.render(null, developerContainer)
+  const recoveryContainer = window.document.createElement('main')
+  window.document.body.append(recoveryContainer)
+  const recoveryActions = []
+  let safetyStatus = 'tripped'
+  const renderRecoveryPanel = () => kit.render(kit.h(window.__Panel, {
+    state: {
+      config: { live_enabled: true, live_room_id: 123 },
+      live_connection: { state: 'receiving', connected: true, listening: true },
+      live_state: { state: safetyStatus === 'tripped' ? 'blocked' : safetyStatus },
+      safety: { status: safetyStatus },
+    },
+    t: key => key,
+    api: {
+      refresh: async () => renderRecoveryPanel(),
+      call: async action => {
+        if (action === 'pause_roast' || action === 'resume_roast') {
+          recoveryActions.push(action)
+          safetyStatus = action === 'pause_roast' ? 'paused' : 'running'
+        }
+        return {}
+      },
+    },
+  }), recoveryContainer)
+  renderRecoveryPanel()
+  await new Promise(resolve => setTimeout(resolve, 30))
+  assert.match(recoveryContainer.textContent, /panel\.console\.safetyTrippedHint/)
+  assert.ok(!recoveryContainer.textContent.includes('panel.console.liveHint'))
+  assert.ok(!recoveryContainer.textContent.includes('panel.console.enabled'))
+  assert.deepEqual(recoveryActions, [], 'recovery requires operator action')
+  clickButton('panel.actions.resume')
+  await new Promise(resolve => setTimeout(resolve, 30))
+  assert.deepEqual(recoveryActions, ['resume_roast'])
+  assert.match(recoveryContainer.textContent, /panel\.console\.liveHint/)
+  assert.match(recoveryContainer.textContent, /panel\.console\.enabled/)
+  clickButton('panel.actions.pause')
+  await new Promise(resolve => setTimeout(resolve, 30))
+  assert.match(recoveryContainer.textContent, /panel\.liveStatusReason\.manual_paused/)
+  clickButton('panel.actions.resume')
+  await new Promise(resolve => setTimeout(resolve, 30))
+  assert.deepEqual(recoveryActions, ['resume_roast', 'pause_roast', 'resume_roast'])
+  kit.render(null, recoveryContainer)
+  recoveryContainer.remove()
   console.log('UI typecheck, compilation, onboarding, login routing, bridge availability, logout, profile actions, settings, action forwarding and avatar privacy passed')
 } finally {
   await window.happyDOM.close()

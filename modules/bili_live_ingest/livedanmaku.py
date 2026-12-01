@@ -285,11 +285,12 @@ class LiveDanmaku:
     def from_gift(cls, data: dict) -> "LiveDanmaku":
         """从 SEND_GIFT 解析礼物消息"""
         d = data.get("data", {})
+        gift_name = str(d.get("giftName") or "").strip()
         return cls(
             msg_type=MessageType.MSG_GIFT,
             uid=int(d.get("uid", 0)),
             nickname=str(d.get("uname", "")),
-            text=f"赠送 {d.get('num', 1)} 个 {d.get('giftName', '礼物')}",
+            text=f"赠送 {d.get('num', 1)} 个 {gift_name or '礼物'}",
             room_id=int(d.get("room_id") or d.get("ruid", 0)),
             medal=MedalInfo(
                 name=str(d.get("medal_info", {}).get("medal_name", "")),
@@ -298,7 +299,7 @@ class LiveDanmaku:
             ) if d.get("medal_info") else None,
             gift=GiftInfo(
                 gift_id=int(d.get("giftId", 0)),
-                gift_name=str(d.get("giftName", "礼物")),
+                gift_name=gift_name,
                 num=int(d.get("num", 1)),
                 coin_type=str(d.get("coin_type", "silver")),
                 total_coin=int(d.get("total_coin", 0)),

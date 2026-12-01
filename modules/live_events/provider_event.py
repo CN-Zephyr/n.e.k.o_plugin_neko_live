@@ -189,6 +189,9 @@ def event_signal_fields(event: Any) -> dict[str, Any]:
         max_length=_PUBLIC_SIGNAL_TEXT_MAX,
     )
     payload: dict[str, Any] = {}
+    gift_id = _optional_non_negative_int(_field(event, "gift_id"), _field(event, "giftId"), _field(gift, "gift_id"))
+    if gift_id:
+        payload["gift_id"] = gift_id
     if gift_name:
         payload["gift_name"] = gift_name
     count = _optional_non_negative_int(_field(event, "gift_count"), _field(event, "num"), _field(gift, "num"))
@@ -359,7 +362,10 @@ def _optional_non_negative_int(*values: Any) -> int | None:
         if not isinstance(value, str):
             continue
         text = value.strip()
-        if not text.isdigit():
+        if not text.isdecimal():
             continue
-        return int(text)
+        try:
+            return int(text)
+        except ValueError:
+            continue
     return None

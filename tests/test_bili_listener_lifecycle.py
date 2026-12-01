@@ -295,6 +295,47 @@ def _fake_listener(monkeypatch: pytest.MonkeyPatch):
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize(("saved_valid", "listener_valid"), [(True, True), (False, True), (True, False)])
+async def test_connect_verifies_both_credentials_without_a_profile(runtime, monkeypatch, saved_valid, listener_valid):
+    from bilibili_api import Api
+
+    await runtime.credential_store.save({"SESSDATA": "fixture", "DedeUserID": "42"})
+    await runtime.reload_credential()
+    module = BiliLiveIngestModule()
+    module.ctx = runtime
+    runtime.bili_live_ingest = module
+    monkeypatch.setattr(module, "lookup_room_status", AsyncMock(return_value=LiveRoomStatus(room_id=123, ok=True)))
+    calls = []
+
+    async def nav(api):
+        listener_check = api.credential is runtime.bili_credential
+        calls.append((api.url, listener_check))
+        return {"isLogin": listener_valid if listener_check else saved_valid}
+
+    async def receive(listener):
+        listener.ready.set()
+        await listener.finished.wait()
+
+    monkeypatch.setattr(Api, "request", nav)
+    monkeypatch.setattr(_FakeListener, "start", receive)
+    try:
+        if saved_valid:
+            status = await runtime.connect_live_room(123)
+            assert status["connected"] is listener_valid
+        else:
+            with pytest.raises(ValueError, match="Bilibili login is required"):
+                await runtime.connect_live_room(123)
+        nav_url = "https://api.bilibili.com/x/web-interface/nav"
+        expected = [(nav_url, False)]
+        if saved_valid:
+            expected.append((nav_url, True))
+        assert calls == expected
+        assert len(_FakeListener.instances) == int(saved_valid and listener_valid)
+    finally:
+        await module.stop_listening()
+
+
+@pytest.mark.asyncio
 async def test_start_returns_only_after_auth_ready() -> None:
     module = _module()
     starting = asyncio.create_task(module.start_listening(123))

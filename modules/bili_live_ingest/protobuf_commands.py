@@ -132,12 +132,13 @@ def send_gift_v2_to_legacy(packet: dict) -> List[dict]:
         if not isinstance(raw_item, bytes):
             continue
         item = decode_fields(raw_item)
-        gift_name = _str(item, 2)
-        if not gift_name:
+        gift_id = _int(item, 1)
+        gift_name = _str(item, 2).strip()
+        if gift_id <= 0 and not gift_name:
             continue
         data = {
             **user,
-            "giftId": _int(item, 1),
+            "giftId": gift_id,
             "giftName": gift_name,
             "num": max(1, _int(item, 3)),
             "giftType": _int(item, 4),

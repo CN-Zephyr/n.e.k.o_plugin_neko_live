@@ -227,19 +227,25 @@ def _signal_event_type(event: ViewerEvent) -> str:
 
 
 async def lookup_live_room(runtime: Any, room_id: Any) -> dict[str, Any]:
+    platform = runtime.live_provider.platform
+    previous_context = runtime.live_room_context
     normalized = runtime.live_provider.normalize_room_ref(room_id)
     room_ref = _public_lookup_room_ref(normalized.get("room_ref") if isinstance(normalized, dict) else "")
     status = await runtime.live_provider.lookup_room_status(room_id)
     configured_room_ref = _public_lookup_room_ref(runtime.live_provider.configured_room_ref())
-    if not configured_room_ref or room_ref == configured_room_ref:
-        remember_live_room_context(runtime, status, platform=runtime.live_provider.platform, room_ref=room_ref)
+    if (
+        platform == runtime.live_provider.platform
+        and runtime.live_room_context is previous_context
+        and (not configured_room_ref or room_ref == configured_room_ref)
+    ):
+        remember_live_room_context(runtime, status, platform=platform, room_ref=room_ref)
     level = "info" if status.ok else "warning"
     runtime.audit.record(
         "live_room_lookup",
         status.message or "live room looked up",
         level=level,
         detail={
-            "platform": runtime.live_provider.platform,
+            "platform": platform,
             "room_ref": room_ref,
             "room_id": status.room_id,
             "ok": status.ok,
@@ -247,7 +253,7 @@ async def lookup_live_room(runtime: Any, room_id: Any) -> dict[str, Any]:
         },
     )
     result = status.to_dict()
-    result["platform"] = runtime.live_provider.platform
+    result["platform"] = platform
     result["room_ref"] = room_ref
     return result
 

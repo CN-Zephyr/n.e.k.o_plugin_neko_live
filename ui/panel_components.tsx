@@ -258,6 +258,7 @@ export function AuthCard({
   t,
   account,
   qrSession,
+  qrGenerationFailed,
   loginDisabled = false,
   statusCheckDisabled = false,
   qrCheckDisabled = loginDisabled,
@@ -271,6 +272,7 @@ export function AuthCard({
   t: PanelTranslator
   account: BiliAccountState
   qrSession: BiliQrSession | null
+  qrGenerationFailed: boolean
   loginDisabled?: boolean
   statusCheckDisabled?: boolean
   qrCheckDisabled?: boolean
@@ -282,6 +284,12 @@ export function AuthCard({
   onLogout: () => void
 }) {
   const loginLoggedIn = account.phase === "authenticated"
+  const retryStatus = account.phase === "unverified" || account.phase === "error"
+  const loginButton = (
+    <Button tone={retryStatus ? "default" : "info"} disabled={loginDisabled} onClick={onLogin}>
+      {t(qrGenerationFailed ? "panel.actions.biliRegenerateQr" : "panel.actions.biliLogin")}
+    </Button>
+  )
   const statusLine = loginLoggedIn
     ? t("panel.auth.loggedIn") + (account.username ? ": " + account.username : "") + (account.uid ? " (UID " + account.uid + ")" : "")
     : account.phase === "loading" || account.phase === "idle"
@@ -311,8 +319,9 @@ export function AuthCard({
                 </>
               ) : (
                 <>
-                  <Button tone="info" disabled={loginDisabled} onClick={onLogin}>{t("panel.actions.biliLogin")}</Button>
+                  {retryStatus ? null : loginButton}
                   <Button tone="success" disabled={statusCheckDisabled} onClick={onStatusCheck}>{t("panel.actions.biliLoginCheck")}</Button>
+                  {retryStatus ? loginButton : null}
                 </>
               )}
               {account.logout_error ? <Button tone="danger" disabled={logoutDisabled} onClick={onLogout}>{t("panel.actions.biliLogout")}</Button> : null}
@@ -347,7 +356,7 @@ export function AuthCard({
                 {qrSession.message ? <Text>{qrSession.message}</Text> : null}
               </Stack>
             ) : null}
-            {!qrSession && account.message ? <Text>{account.message}</Text> : null}
+            {!qrSession && !retryStatus && account.message ? <Text>{account.message}</Text> : null}
           </Stack>
         )}
       </Stack>

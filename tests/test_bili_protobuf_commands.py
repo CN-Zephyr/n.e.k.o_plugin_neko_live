@@ -19,6 +19,7 @@ from plugin.plugins.neko_live.modules.bili_live_ingest.protobuf_commands import 
     online_rank_v3_to_legacy,
     send_gift_v2_to_legacy,
 )
+from plugin.plugins.neko_live.modules.live_support_events import LiveSupportEventsModule
 
 
 def _varint(value: int) -> bytes:
@@ -119,6 +120,43 @@ async def test_send_gift_v2_dispatches_as_send_gift_with_support_metadata():
 
     live_event = BiliLiveIngestModule()._to_live_event("SEND_GIFT", event)
     assert live_event.type == "gift"
+
+
+async def test_id_only_gift_reaches_support_and_dashboard(runtime):
+    runtime.config.live_enabled = True
+    runtime.config.live_mode = "solo_stream"
+    runtime.config.dry_run = True
+    runtime.safety_guard.set_connected(True)
+    ingest = BiliLiveIngestModule()
+    runtime.bili_live_ingest = ingest
+    ingest.ctx = runtime
+    got = []
+    listener = DanmakuListener(room_id=100, callbacks={"on_event": lambda cmd, event: got.append((cmd, event))})
+    packet = _send_gift_v2(
+        _len_field(2, " "),  # Neither a catalog ID nor a name.
+        _gift_item("", 2, 200, "gold", "tid-1"),
+        _gift_item("Flower", 1, 100, "gold", "tid-2"),
+    )
+    await listener._dispatch_message("SEND_GIFT_V2", packet)
+
+    assert len(got) == 2
+    for (cmd, event), name, count, delivery in zip(got, ("", "Flower"), (2, 1), ("tid-1", "tid-2"), strict=True):
+        live = ingest._to_live_event(cmd, event)
+        payload = LiveSupportEventsModule()._payload_for_event(event, event_type_hint=live.type, fallback_event=live)
+        assert payload["gift_id"] == 31036
+        assert payload["provider_event_id"] == delivery
+        result = await runtime.handle_live_payload(payload)
+        public_event = result.to_public_dict()["event"]
+        assert public_event["gift_id"] == 31036
+        assert public_event.get("gift_name", "") == name
+        assert public_event["gift_count"] == count
+        if delivery == "tid-1":
+            assert result.status == "dry_run"
+            latest = (await runtime.dashboard_state())["recent_results"][0]
+            assert latest["response_module"] == "live_support_events"
+            assert latest["event"] == public_event
+        else:
+            assert (result.status, result.reason) == ("skipped", "support event rate limited")
 
 
 async def test_interact_word_v2_dispatches_entry_and_follow():

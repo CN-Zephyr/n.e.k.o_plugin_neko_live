@@ -160,7 +160,6 @@ async def test_bili_login_check_none_state_stays_waiting():
         credential_reloader=lambda: None,
     )
     service._login_session = Session()
-    service._login_generated_at = 0.0
     service._require_login_sdk = lambda: (object, Events)
 
     result = await service.login_check()
@@ -263,216 +262,125 @@ async def test_bili_logout_supersedes_in_flight_qr_login(runtime, tmp_path, monk
     assert not (tmp_path / "bili_credential.enc").exists()
 
 
-class _CredentialCheckStub:
-    def __init__(self, *, valid: bool = True, uid: str = "42") -> None:
-        self.valid = valid
-        self.dedeuserid = uid
-        self.validity_checks = 0
-
-    async def check_valid(self) -> bool:
-        self.validity_checks += 1
-        return self.valid
-
-
-def _bili_auth_for_credential(credential: object) -> BiliAuthService:
-    async def provide_credential() -> object:
-        return credential
+def _bili_auth_for_credential():
+    from bilibili_api import Credential
 
     return BiliAuthService(
-        credential_provider=provide_credential,
-        credential_saver=lambda _payload: True,
-        credential_reloader=lambda: None,
+        credential_provider=AsyncMock(return_value=Credential(sessdata="synthetic", dedeuserid="42")),
+        credential_saver=AsyncMock(return_value=True),
+        credential_reloader=AsyncMock(),
     )
 
 
 @pytest.mark.asyncio
-async def test_bili_credential_normal_profile_success_requires_validity_request(
-    monkeypatch: pytest.MonkeyPatch,
-):
-    from bilibili_api import user as bili_user_module
+@pytest.mark.parametrize(
+    ("nav", "state", "uid", "username"),
+    [
+        ({"isLogin": True, "mid": 43, "uname": "viewer"}, "authenticated", "43", "viewer"),
+        ({"isLogin": True}, "authenticated", "42", ""),
+        ({"isLogin": False, "uname": "public name"}, "unauthenticated", "", ""),
+        ({"uname": "public name"}, "unverified", "42", ""),
+        ({"isLogin": 1}, "unverified", "42", ""),
+        (None, "unverified", "42", ""),
+    ],
+)
+async def test_bili_status_uses_only_the_verification_response(monkeypatch, nav, state, uid, username):
+    from bilibili_api import Api
 
-    credential = _CredentialCheckStub()
+    urls = []
 
-    class User:
-        def __init__(self, *, uid: int, credential: object) -> None:
-            assert uid == 42
-            assert credential is not None
+    async def request(api):
+        urls.append(api.url)
+        return nav
 
-        async def get_user_info(self) -> dict[str, str]:
-            return {"name": "alice"}
-
-    monkeypatch.setattr(bili_user_module, "User", User)
-
-    result = await _bili_auth_for_credential(credential).check_credential()
-
-    assert result["logged_in"] is True
-    assert result["username"] == "alice"
-    assert credential.validity_checks == 1
-
-
-@pytest.mark.asyncio
-async def test_bili_credential_profile_failure_falls_back_to_valid_credential(
-    monkeypatch: pytest.MonkeyPatch,
-):
-    from bilibili_api import user as bili_user_module
-
-    credential = _CredentialCheckStub(valid=True)
-
-    class User:
-        def __init__(self, *, uid: int, credential: object) -> None:
-            assert uid == 42
-            assert credential is not None
-
-        async def get_user_info(self) -> dict[str, str]:
-            raise RuntimeError("temporary profile outage with private detail")
-
-    monkeypatch.setattr(bili_user_module, "User", User)
-
-    result = await _bili_auth_for_credential(credential).check_credential()
-
-    assert result == {
-        "logged_in": True,
-        "auth_state": "authenticated",
-        "uid": "42",
-        "username": "",
-        "message": "credential valid; account profile temporarily unavailable",
-    }
-    assert credential.validity_checks == 1
-    assert "private detail" not in repr(result)
+    monkeypatch.setattr(Api, "request", request)
+    result = await _bili_auth_for_credential().check_credential()
+    assert urls == ["https://api.bilibili.com/x/web-interface/nav"]
+    assert result["auth_state"] == state
+    assert result["logged_in"] is (state == "authenticated")
+    assert result.get("uid", "") == uid
+    assert result.get("username", "") == username
 
 
 @pytest.mark.asyncio
-async def test_bili_credential_profile_failure_rejects_invalid_credential(
-    monkeypatch: pytest.MonkeyPatch,
-):
-    from bilibili_api import user as bili_user_module
+@pytest.mark.parametrize(("code", "state"), [(-101, "unauthenticated"), (-412, "unverified")])
+async def test_bili_status_distinguishes_logout_from_platform_errors(monkeypatch, code, state):
+    import json
 
-    credential = _CredentialCheckStub(valid=False)
+    from bilibili_api import Api
 
-    class User:
-        def __init__(self, *, uid: int, credential: object) -> None:
-            assert uid == 42
-            assert credential is not None
+    async def request(api):
+        payload = {"code": code, "data": {"isLogin": False}}
+        response = SimpleNamespace(code=200, headers={}, utf8_text=lambda: json.dumps(payload))
+        return api._process_response(response)
 
-        async def get_user_info(self) -> dict[str, str]:
-            raise RuntimeError("profile unavailable")
-
-    monkeypatch.setattr(bili_user_module, "User", User)
-
-    result = await _bili_auth_for_credential(credential).check_credential()
-
-    assert result == {
-        "logged_in": False,
-        "auth_state": "unauthenticated",
-        "message": "credential could not be verified; please login again",
-    }
-    assert credential.validity_checks == 1
+    monkeypatch.setattr(Api, "request", request)
+    result = await _bili_auth_for_credential().check_credential()
+    assert result["auth_state"] == state
+    assert result["logged_in"] is False
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("missing_checker", [False, True])
-async def test_public_profile_success_cannot_verify_invalid_or_uncheckable_cookie(missing_checker, monkeypatch):
-    from unittest.mock import AsyncMock
+async def test_bili_login_with_valid_session_and_no_name_does_not_fetch_profile_or_generate_qr(monkeypatch):
+    from bilibili_api import Api
 
-    credential = SimpleNamespace(sessdata="present", dedeuserid="42") if missing_checker else _CredentialCheckStub(valid=False)
-    service = _bili_auth_for_credential(credential)
-    profile = AsyncMock(return_value={"name": "public profile"})
-    monkeypatch.setattr(service, "_fetch_user_info", profile)
-    assert (await service.check_credential())["logged_in"] is False
-    profile.assert_not_awaited()
-
-
-@pytest.mark.asyncio
-async def test_bili_login_profile_failure_keeps_valid_existing_login_without_qr(
-    monkeypatch: pytest.MonkeyPatch,
-):
-    from bilibili_api import user as bili_user_module
-
-    credential = _CredentialCheckStub(valid=True)
-
-    class User:
-        def __init__(self, *, uid: int, credential: object) -> None:
-            assert uid == 42
-            assert credential is not None
-
-        async def get_user_info(self) -> dict[str, str]:
-            raise RuntimeError("temporary profile outage")
-
-    monkeypatch.setattr(bili_user_module, "User", User)
-    service = _bili_auth_for_credential(credential)
-    service._require_login_sdk = lambda: (_ for _ in ()).throw(
-        AssertionError("valid existing login must not create a new QR session")
-    )
-
+    service = _bili_auth_for_credential()
+    request = AsyncMock(return_value={"isLogin": True})
+    monkeypatch.setattr(Api, "request", request)
     result = await service.login()
-
-    assert result == {
-        "status": "already_logged_in",
-        "logged_in": True,
-        "auth_state": "authenticated",
-        "qr_active": False,
-        "message": "B站凭据有效；账号资料暂不可用。",
-        "uid": "42",
-        "username": "",
-    }
-    assert credential.validity_checks == 1
-    assert service._login_session is None
+    assert result["status"] == "already_logged_in"
+    assert result["logged_in"] is True
+    assert result["qr_active"] is False
+    assert result["username"] == ""
+    request.assert_awaited_once()
 
 
 @pytest.mark.asyncio
-async def test_bili_existing_login_profile_failure_rejects_invalid_credential(
-    monkeypatch: pytest.MonkeyPatch,
-):
-    from bilibili_api import user as bili_user_module
+async def test_bili_logout_supersedes_pending_login_info(monkeypatch):
+    service = _bili_auth_for_credential()
+    entered, release = asyncio.Event(), asyncio.Event()
 
-    credential = _CredentialCheckStub(valid=False)
+    async def delayed_login_info(_credential):
+        entered.set()
+        await release.wait()
+        return {"isLogin": True, "uname": "old account"}
 
-    class User:
-        def __init__(self, *, uid: int, credential: object) -> None:
-            assert uid == 42
-            assert credential is not None
-
-        async def get_user_info(self) -> dict[str, str]:
-            raise RuntimeError("profile unavailable")
-
-    monkeypatch.setattr(bili_user_module, "User", User)
-    service = _bili_auth_for_credential(credential)
-
-    assert await service._check_existing_login() is None
-    assert credential.validity_checks == 1
+    monkeypatch.setattr(service, "_login_info", delayed_login_info)
+    checking = asyncio.create_task(service.check_credential())
+    try:
+        await asyncio.wait_for(entered.wait(), timeout=5)
+        await service.delete_credential(AsyncMock(return_value=[]))
+    finally:
+        release.set()
+    result = await checking
+    assert result["logged_in"] is False
+    assert result["auth_state"] == "unverified"
+    assert "old account" not in repr(result)
 
 
 @pytest.mark.asyncio
-async def test_bili_existing_login_without_uid_requires_valid_credential():
-    valid = _CredentialCheckStub(valid=True, uid="")
-    invalid = _CredentialCheckStub(valid=False, uid="")
+async def test_bili_qr_done_returns_saved_account_without_looking_up_profile(monkeypatch):
+    from bilibili_api import Api
+    from bilibili_api.login_v2 import QrCodeLoginEvents
 
-    valid_result = await _bili_auth_for_credential(valid)._check_existing_login()
-    invalid_result = await _bili_auth_for_credential(invalid)._check_existing_login()
+    service = _bili_auth_for_credential()
+    request = AsyncMock()
+    monkeypatch.setattr(Api, "request", request)
+    service._login_session = SimpleNamespace(
+        check_state=AsyncMock(return_value=QrCodeLoginEvents.DONE),
+        get_credential=lambda: SimpleNamespace(sessdata="synthetic", dedeuserid=42),
+    )
+    result = await service.login_check()
+    assert (result["status"], result["uid"], result["username"]) == ("done", "42", "")
+    assert result["logged_in"] is True
+    service._credential_saver.assert_awaited_once()
+    service._credential_reloader.assert_awaited_once()
+    service._credential_provider.assert_not_awaited()
+    request.assert_not_awaited()
 
-    assert valid_result == {
-        "status": "already_logged_in",
-        "logged_in": True,
-        "auth_state": "authenticated",
-        "qr_active": False,
-        "message": "B站凭据有效；账号资料暂不可用。",
-        "uid": "",
-        "username": "",
-    }
-    assert invalid_result is None
-    assert valid.validity_checks == 1
-    assert invalid.validity_checks == 1
 
-
-class _HangingCredential:
-    def __init__(self, uid: str = "42") -> None:
-        self.dedeuserid = uid
-        self.validity_checks = 0
-
-    async def check_valid(self) -> bool:
-        self.validity_checks += 1
-        await asyncio.sleep(30)
-        return True
+async def _hanging_login_info(_credential):
+    await asyncio.Event().wait()
 
 
 class _QrLoginStub:
@@ -487,37 +395,18 @@ class _QrLoginStub:
 
 
 @pytest.mark.asyncio
-async def test_bili_login_hanging_profile_still_shows_qr_quickly(
-    monkeypatch: pytest.MonkeyPatch,
-):
-    from bilibili_api import user as bili_user_module
+async def test_bili_login_can_offer_qr_after_verification_times_out(monkeypatch):
     from plugin.plugins.neko_live.adapters import bili_auth_service as auth_mod
 
-    monkeypatch.setattr(auth_mod, "_PROFILE_FETCH_TIMEOUT_SECONDS", 0.05)
     monkeypatch.setattr(auth_mod, "_CREDENTIAL_VALIDITY_TIMEOUT_SECONDS", 0.05)
-    monkeypatch.setattr(auth_mod, "_EXISTING_LOGIN_CHECK_TIMEOUT_SECONDS", 0.2)
-    monkeypatch.setattr(auth_mod, "_QR_GENERATE_TIMEOUT_SECONDS", 1.0)
-
-    class User:
-        def __init__(self, *, uid: int, credential: object) -> None:
-            assert uid == 42
-            assert credential is not None
-
-        async def get_user_info(self) -> dict[str, str]:
-            await asyncio.sleep(5)
-            return {"name": "late"}
-
-    monkeypatch.setattr(bili_user_module, "User", User)
-    service = _bili_auth_for_credential(_HangingCredential())
+    service = _bili_auth_for_credential()
+    monkeypatch.setattr(service, "_login_info", _hanging_login_info)
     service._require_login_sdk = lambda: (_QrLoginStub, object)
 
-    started = time.monotonic()
-    result = await service.login()
-    elapsed = time.monotonic() - started
+    result = await asyncio.wait_for(service.login(), timeout=2)
 
     assert result["status"] == "qrcode_ready"
     assert result["qrcode_image"].startswith("data:image/png;base64,")
-    assert elapsed < 1.0
     assert service._login_session is not None
 
 
@@ -592,70 +481,17 @@ async def test_bili_login_check_hanging_poll_fails_quickly(
 
 
 @pytest.mark.asyncio
-async def test_bili_credential_hanging_profile_falls_back_to_validity(
-    monkeypatch: pytest.MonkeyPatch,
-):
-    from bilibili_api import user as bili_user_module
+async def test_bili_credential_validity_timeout_rejects_unverified_sessdata(monkeypatch):
     from plugin.plugins.neko_live.adapters import bili_auth_service as auth_mod
 
-    monkeypatch.setattr(auth_mod, "_PROFILE_FETCH_TIMEOUT_SECONDS", 0.05)
-
-    class User:
-        def __init__(self, *, uid: int, credential: object) -> None:
-            assert uid == 42
-            assert credential is not None
-
-        async def get_user_info(self) -> dict[str, str]:
-            await asyncio.sleep(5)
-            return {"name": "late"}
-
-    monkeypatch.setattr(bili_user_module, "User", User)
-    credential = _CredentialCheckStub(valid=True)
-    started = time.monotonic()
-    result = await _bili_auth_for_credential(credential).check_credential()
-    elapsed = time.monotonic() - started
-
-    assert result == {
-        "logged_in": True,
-        "auth_state": "authenticated",
-        "uid": "42",
-        "username": "",
-        "message": "credential valid; account profile temporarily unavailable",
-    }
-    assert credential.validity_checks == 1
-    assert elapsed < 1.0
-
-
-@pytest.mark.asyncio
-async def test_bili_credential_validity_timeout_rejects_unverified_sessdata(
-    monkeypatch: pytest.MonkeyPatch,
-):
-    from bilibili_api import user as bili_user_module
-    from plugin.plugins.neko_live.adapters import bili_auth_service as auth_mod
-
-    monkeypatch.setattr(auth_mod, "_PROFILE_FETCH_TIMEOUT_SECONDS", 0.05)
     monkeypatch.setattr(auth_mod, "_CREDENTIAL_VALIDITY_TIMEOUT_SECONDS", 0.05)
-
-    class User:
-        def __init__(self, *, uid: int, credential: object) -> None:
-            assert uid == 42
-            assert credential is not None
-
-        async def get_user_info(self) -> dict[str, str]:
-            await asyncio.sleep(5)
-            return {"name": "late"}
-
-    monkeypatch.setattr(bili_user_module, "User", User)
-    credential = _HangingCredential()
-    credential.sessdata = "sess"
-    started = time.monotonic()
-    result = await _bili_auth_for_credential(credential).check_credential()
-    elapsed = time.monotonic() - started
+    service = _bili_auth_for_credential()
+    monkeypatch.setattr(service, "_login_info", _hanging_login_info)
+    result = await asyncio.wait_for(service.check_credential(), timeout=2)
 
     assert result["logged_in"] is False
     assert result["auth_state"] == "unverified"
     assert result["uid"] == "42"
-    assert elapsed < 1.0
 
 
 @pytest.mark.asyncio
@@ -685,37 +521,21 @@ async def test_bili_login_check_unknown_state_marks_qr_inactive():
 
 
 @pytest.mark.asyncio
-async def test_bili_login_timeout_does_not_claim_existing_sessdata_valid(
-    monkeypatch: pytest.MonkeyPatch,
-):
-    from bilibili_api import user as bili_user_module
+async def test_bili_login_probe_deadline_does_not_claim_existing_sessdata_valid(monkeypatch):
     from plugin.plugins.neko_live.adapters import bili_auth_service as auth_mod
 
-    monkeypatch.setattr(auth_mod, "_PROFILE_FETCH_TIMEOUT_SECONDS", 0.05)
-    monkeypatch.setattr(auth_mod, "_CREDENTIAL_VALIDITY_TIMEOUT_SECONDS", 0.05)
     monkeypatch.setattr(auth_mod, "_EXISTING_LOGIN_CHECK_TIMEOUT_SECONDS", 0.05)
-
-    class User:
-        def __init__(self, *, uid: int, credential: object) -> None:
-            assert credential is not None
-
-        async def get_user_info(self) -> dict[str, str]:
-            await asyncio.sleep(5)
-            return {"name": "late"}
-
-    monkeypatch.setattr(bili_user_module, "User", User)
-    credential = _HangingCredential()
-    credential.sessdata = "sess"
-    service = _bili_auth_for_credential(credential)
+    service = _bili_auth_for_credential()
+    monkeypatch.setattr(service, "_login_info", _hanging_login_info)
     service._require_login_sdk = lambda: (_QrLoginStub, object)
 
-    started = time.monotonic()
-    result = await service.login()
-    elapsed = time.monotonic() - started
-
+    result = await asyncio.wait_for(service.login(), timeout=2)
     assert result["status"] == "qrcode_ready"
-    assert elapsed < 1.0
     assert service._login_session is not None
+
+
+@pytest.mark.asyncio
+async def test_concurrent_avatar_roasts_are_sent_once():
     class Audit:
         def __init__(self):
             self.records = []

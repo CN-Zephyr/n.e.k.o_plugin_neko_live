@@ -133,7 +133,7 @@ class LiveProviderRouter:
             raise ValueError(f"unsupported live platform: {self.platform}")
         return normalizer(payload)
 
-    async def lookup_room_status(self, room_ref: Any) -> LiveRoomStatus:
+    async def lookup_room_status(self, room_ref: Any, *, for_connect: bool = False) -> LiveRoomStatus:
         normalized = self.normalize_room_ref(room_ref)
         if not normalized.get("ok"):
             return LiveRoomStatus(room_id=0, ok=False, message=str(normalized.get("message") or "room not configured"))
@@ -142,6 +142,8 @@ class LiveProviderRouter:
         if not callable(lookup):
             return LiveRoomStatus(room_id=0, ok=False, message=f"unsupported live platform: {self.platform}")
         if self.platform == "bilibili":
+            if for_connect:
+                return await lookup(int(normalized.get("room_id") or 0), for_connect=True)
             return await lookup(int(normalized.get("room_id") or 0))
         return await lookup(str(normalized.get("room_ref") or ""))
 

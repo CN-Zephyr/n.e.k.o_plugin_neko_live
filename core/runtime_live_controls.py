@@ -8,6 +8,7 @@ from typing import Any
 from .contracts import LiveConfig
 from .runtime_live_listener import (
     begin_live_listener_operation,
+    bili_listener_auth_state,
     is_current_live_listener_operation,
     refresh_live_room_context,
 )
@@ -270,6 +271,18 @@ async def set_live_room(runtime: Any, room_id: Any, *, operation_id: int | None 
     return config
 
 
+def _is_listening_to_room(runtime: Any, platform: str, room_ref: str) -> bool:
+    provider = runtime.live_provider
+    if provider.configured_room_ref() != room_ref or not provider.is_listening():
+        return False
+    if platform == "bilibili":
+        # Config can already reference a new room while its old listener is retiring.
+        # The requested ID also works for short room numbers resolved by Bilibili.
+        state = provider.listener_state()
+        return str(state.get("requested_room_id") or state.get("room_id") or "") == room_ref
+    return True
+
+
 async def connect_live_room(
     runtime: Any,
     room_id: Any = 0,
@@ -284,10 +297,20 @@ async def connect_live_room(
     if not normalized.get("ok"):
         raise ValueError(str(normalized.get("message") or "room_ref must be configured before connecting"))
     target_room_ref = str(normalized.get("room_ref") or "")
+    platform = str(normalized.get("platform") or runtime.live_provider.platform)
+    if (
+        platform == "bilibili"
+        and runtime.config.live_enabled
+        and runtime._accepting_live_events
+        and runtime.live_connection_auth_mode == "authenticated"
+        and runtime.bili_credential is not None
+        and _is_listening_to_room(runtime, platform, target_room_ref)
+    ):
+        return runtime.live_connection_snapshot()
     operation_id = begin_live_listener_operation(runtime)
     auth_mode = await _resolve_connection_auth_mode(
         runtime,
-        platform=str(normalized.get("platform") or runtime.live_provider.platform),
+        platform=platform,
         operation_id=operation_id,
     )
     previous_auth_mode = getattr(runtime, "live_connection_auth_mode", "unknown")
@@ -304,7 +327,7 @@ async def connect_live_room(
         if not is_current_live_listener_operation(runtime, operation_id):
             return runtime.live_connection_snapshot()
         runtime.live_connection_auth_mode = auth_mode
-    if runtime.live_provider.is_listening() and target_room_ref == runtime.live_provider.configured_room_ref():
+    if _is_listening_to_room(runtime, platform, target_room_ref):
         return runtime.live_connection_snapshot()
     await _refresh_connect_room_context(runtime, target_room_ref)
     if not is_current_live_listener_operation(runtime, operation_id) or getattr(runtime, "_stopping", False):
@@ -339,8 +362,8 @@ async def connect_live_room(
 
 
 async def _refresh_connect_room_context(runtime: Any, room_ref: str) -> None:
-    if _live_room_context_is_current(runtime, room_ref):
-        return
+    # A configured room can start broadcasting between setup and listener startup.
+    # Let the provider apply its freshness policy to every new session.
     try:
         await asyncio.wait_for(
             refresh_live_room_context(runtime, room_ref),
@@ -353,15 +376,6 @@ async def _refresh_connect_room_context(runtime: Any, room_ref: str) -> None:
             level="warning",
             detail={"room_ref": str(room_ref or "")[:120]},
         )
-
-
-def _live_room_context_is_current(runtime: Any, room_ref: str) -> bool:
-    context = getattr(runtime, "live_room_context", None)
-    if not isinstance(context, dict):
-        return False
-    if str(context.get("room_ref") or "").strip() != str(room_ref or "").strip():
-        return False
-    return str(context.get("live_status") or "unknown") not in {"", "unknown"}
 
 
 async def _resolve_connection_auth_mode(
@@ -400,21 +414,24 @@ async def _resolve_connection_auth_mode(
     if platform != "bilibili":
         return "provider_managed"
 
-    try:
-        candidate = await runtime.bili_login_status()
-        status = candidate if isinstance(candidate, dict) else {}
-    except Exception as exc:
-        status = {
-            "logged_in": False,
-            "message": f"account status could not be verified: {type(exc).__name__}",
-        }
+    auth_state = await bili_listener_auth_state(runtime)
     if operation_id is not None and not is_current_live_listener_operation(runtime, operation_id):
         return "unknown"
-    if (
-        status.get("logged_in") is True
-        and getattr(runtime, "bili_credential", None) is not None
-    ):
+    if auth_state == "authenticated":
         return "authenticated"
+    if auth_state == "unverified":
+        if not runtime._accepting_live_events and not runtime.live_provider.is_listening():
+            runtime.live_connection_state = "disconnected"
+            runtime.live_connection_auth_mode = "unknown"
+            runtime.config.live_enabled = False
+            runtime.safety_guard.set_connected(False)
+        runtime.audit.record(
+            "live_connection_auth_unverified",
+            "Bilibili account verification temporarily unavailable; retry connection",
+            level="warning",
+            detail={"platform": "bilibili"},
+        )
+        raise ValueError("Bilibili account verification temporarily unavailable; please retry")
 
     owns_state, stop_error = await _stop_listener_for_auth_failure(runtime, operation_id)
     if not owns_state:

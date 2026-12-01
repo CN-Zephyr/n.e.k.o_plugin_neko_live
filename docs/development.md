@@ -719,7 +719,9 @@ UI 侧：3 个 room action 的 `room_id` input_schema 收 `string`、handler 传
 
 **安全模型**：各平台使用独立的加密凭据命名空间。Windows 对 Fernet 密钥增加账户级 DPAPI 保护，旧格式迁移、失败降级及注销见[观众与安全存储](modules/viewer_stores.md)。凭据只用于平台操作，公开状态仅显示账号标识及登录状态。
 
-登录状态校验和“开始登录前检查既有账号”都优先复用用户资料请求；资料请求成功时不会追加第二次校验。若资料接口瞬时异常，才调用 SDK 凭据有效性检查兜底：凭据仍有效时保持登录态但暂时不返回用户名，也不会错误生成新二维码；有效性检查自己超时且本地仍有 SESSDATA 时同样保持已登录，不得当成掉线。凭据检查明确失败时才要求重新扫码。缺少可用 UID 的旧凭据也必须先通过该校验，不能仅凭本地文件存在就声明已登录。资料请求、凭据校验、二维码生成与扫码轮询都必须有短超时（资料 3s、校验 2s、既有登录检查总计 4s、生码/轮询 8s）；超时后不得继续空等到 Hosted UI 的 30s 上限。点「扫码登录」时既有登录检查超时：本地有 SESSDATA 则保持已登录，没有才出新码。该兜底不做后台轮询、不记录异常正文或凭据，只在异常路径增加一次网络请求。
+登录状态取自 B 站对当前凭据的校验结果。账号显示名是可选字段，检查登录、准备连接、完成扫码都无需再查询公开资料。校验超时返回 `unverified`，本地存在凭据文件不能证明仍然有效。凭据校验上限为 5 秒，二维码生成和轮询分别有 8 秒上限。
+
+二维码成功生成后才可轮询。宿主 SDK 的 `SCAN` 表示等待扫描，`CONF` 表示等待在手机上确认，`DONE` 才触发凭据保存和重载。出码失败或会话已被替换时，后续检查不能轮询失败的会话，也不能清掉更新的二维码。
 
 **责任模块 / 入口数据流**：
 - `stores/credential_store.py` `CredentialStore`：命名空间加密 `save`/`load`/`delete`；默认 `bili` namespace 保持旧 `bili_credential.*` 文件名，抖音等新平台使用独立 `{namespace}_credential.*` 文件；`build_credential()` 仍只服务 B 站 `bilibili_api.Credential`，走 `to_thread` 不阻塞。
@@ -730,7 +732,7 @@ UI 侧：3 个 room action 的 `room_id` input_schema 收 `string`、handler 传
 
 **UI / action**：控制台的“管理账号与平台”弹窗承载 B 站扫码登录、检查状态和退出登录；4 个 `@ui.action`（group `auth`）：`bili_login` / `bili_login_check` / `bili_login_status` / `bili_logout`。`connect_live_room` 只接受直播间目标，不接受绕过登录的参数。
 
-**经过 safety_guard 吗 / 失败降级**：登录流程**不经 pipeline**（账号管理、不产出锐评）。凭据缺失、失效或无法校验时一律 fail closed，runtime 进入 `auth_required`，provider 也拒绝创建 listener。React 面板、兼容面板、action schema、runtime API 和压力工具都不提供无账号入口；连接快照只投影 `auth_mode=authenticated|provider_managed|unknown`。保存失败必须报错，不得静默。
+**连接与失败处理**：账号管理不产生直播回复。重复连接已正常监听的同一 B 站房间时返回当前状态。新建连接仍需运行时与 provider 分别确认凭据；校验暂时不可用时可稍后重试，凭据缺失或确认失效时需要登录。凭据保存失败必须报错。
 
 **读写了哪些用户数据**：只读写本机加密凭据文件；**不进** viewer_store / audit（明文）。
 

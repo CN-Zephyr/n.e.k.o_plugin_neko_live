@@ -62,6 +62,7 @@ class ViewerEvent:
             if gift_coin_type:
                 data["support_gift_coin_type"] = gift_coin_type
             for raw_key, public_key in (
+                ("gift_id", "gift_id"),
                 ("gift_count", "gift_count"),
                 ("gift_value", "gift_value"),
                 ("gift_num", "support_gift_num"),

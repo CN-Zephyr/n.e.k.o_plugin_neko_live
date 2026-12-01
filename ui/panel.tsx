@@ -197,10 +197,11 @@ export default function NekoLivePanel(props: PluginSurfaceProps<DashboardState>)
   const [queriedRoomRef, setQueriedRoomRef] = useState("")
   const [biliAccount, setBiliAccount] = useState<BiliAccountState>(INITIAL_BILI_ACCOUNT_STATE)
   const [biliQr, setBiliQr] = useState<BiliQrSession | null>(null)
+  const [biliQrGenerationFailed, setBiliQrGenerationFailed] = useState(false)
   const biliAuthRequestSeqRef = useRef(0)
   const biliPendingTokenRef = useRef(0)
-  const [douyinAuthState, setDouyinAuthState] = useState<any>(null)
-  const [twitchAuthState, setTwitchAuthState] = useState<any>(null)
+  const [douyinAuthState, setDouyinAuthState] = useState<any>(undefined)
+  const [twitchAuthState, setTwitchAuthState] = useState<any>(undefined)
   const [twitchRemainingSeconds, setTwitchRemainingSeconds] = useState(0)
   const [consoleDialog, setConsoleDialog] = useState<"account" | "room" | "theme" | "pacing" | "diagnostics" | "">("")
   const [interactionDialog, setInteractionDialog] = useState<"avatar_roast" | "danmaku_response" | "danmaku_filter" | "live_support_events" | "song_request" | "warmup_hosting" | "idle_hosting" | "active_engagement" | "">("")
@@ -248,7 +249,12 @@ export default function NekoLivePanel(props: PluginSurfaceProps<DashboardState>)
   const closeConsoleDialog = useCallback(() => { setConsoleDialog("") }, [])
   const closeInteractionDialog = useCallback(() => { setInteractionDialog("") }, [])
   const toast = useToast()
-  const configForm = useForm({ ...configDefaults })
+  const configForm = useForm({ ...configDefaults, live_platform: String(config.live_platform || "bilibili") })
+  const livePlatform = String(configForm.values.live_platform || config.live_platform || "bilibili")
+  const selectedPlatformAccount = livePlatform === "twitch" ? twitchAuthState : douyinAuthState
+  const platformAccountChecking = livePlatform !== "bilibili" && selectedPlatformAccount === undefined
+  const platformAccountCheckFailed = livePlatform !== "bilibili" && selectedPlatformAccount?.statusCheckFailed === true
+  const platformAccountHint = platformAccountChecking ? t("panel.auth.checking") : platformAccountCheckFailed ? t("panel.auth.checkFailed") : ""
   const sandboxForm = useForm({ ...sandboxDefaults })
   const presetViewerNickname = t("panel.dev.emitter.defaultNickname")
   const presetViewerDanmaku = t("panel.dev.emitter.defaultDanmaku")
@@ -685,8 +691,7 @@ export default function NekoLivePanel(props: PluginSurfaceProps<DashboardState>)
   }
 
   async function connectRoom() {
-    if (connectPending || sessionInProgress) return
-    await saveSubThemeSettings()
+    if (!canStart) return
     const roomRef = String(
       configForm.values.live_room_ref ||
       configForm.values.live_room_id ||
@@ -700,6 +705,7 @@ export default function NekoLivePanel(props: PluginSurfaceProps<DashboardState>)
     }
     setConnectPending(true)
     try {
+      await saveSubThemeSettings()
       const result = unwrapActionResult(await props.api.call("connect_live_room", {
         room_id: roomRef,
       }))
@@ -754,12 +760,13 @@ export default function NekoLivePanel(props: PluginSurfaceProps<DashboardState>)
       setBiliAccount(next)
       if (next.phase === "authenticated") {
         setBiliQr(null)
+        setBiliQrGenerationFailed(false)
         if (notifyToast) {
           toast.success(t("panel.auth.loginDone"))
           await refreshDashboard(true)
         }
       } else if (notifyToast) {
-        if (next.phase === "unverified") toast.warning(next.message || t("panel.auth.unverified"))
+        if (next.phase === "unverified") toast.warning(t("panel.auth.unverified"))
         else if (next.message) toast.info(next.message)
       }
     } catch (err) {
@@ -781,11 +788,13 @@ export default function NekoLivePanel(props: PluginSurfaceProps<DashboardState>)
     const reqId = ++biliAuthRequestSeqRef.current
     const pendingToken = ++biliPendingTokenRef.current
     setAuthPending("bili_login")
+    // Starting a new login invalidates the previous QR on the server.
+    setBiliQr(null)
     try {
       const result = await callBiliAuth("bili_login")
       if (biliAuthRequestSeqRef.current !== reqId) return
+      setBiliQrGenerationFailed(false)
       if (result.logged_in || result.auth_state === "authenticated" || result.status === "already_logged_in" || result.status === "done") {
-        setBiliQr(null)
         setBiliAccount(normalizeBiliAccountResult(result))
         toast.success(t("panel.auth.loggedIn"))
         await refreshDashboard(true)
@@ -797,11 +806,11 @@ export default function NekoLivePanel(props: PluginSurfaceProps<DashboardState>)
         })
         toast.info(t("panel.auth.scanHint"))
       } else {
-        setBiliQr(null)
         if (result.message) toast.info(String(result.message))
       }
     } catch (err) {
       if (biliAuthRequestSeqRef.current !== reqId) return
+      setBiliQrGenerationFailed(true)
       toast.error(err instanceof Error ? err.message : String(err))
     } finally {
       if (biliPendingTokenRef.current === pendingToken) setAuthPending("")
@@ -1015,20 +1024,27 @@ export default function NekoLivePanel(props: PluginSurfaceProps<DashboardState>)
   }
 
   useEffect(() => {
-    ;(async () => {
-      await refreshBiliStatus({ silent: true })
+    if (livePlatform === "bilibili") {
+      void refreshBiliStatus({ silent: true })
+      return () => { biliAuthRequestSeqRef.current += 1 }
+    }
+    if (!platformAccountChecking) return
+    let active = true
+    const isTwitch = livePlatform === "twitch"
+    const setAccount = isTwitch ? setTwitchAuthState : setDouyinAuthState
+    async function readAccount() {
+      let result
       try {
-        setDouyinAuthState(unwrapActionResult(await props.api.call("douyin_cookie_status")))
+        result = unwrapActionResult(await props.api.call(isTwitch ? "twitch_login_status" : "douyin_cookie_status"))
       } catch {
-        /* Douyin auth status is optional until that provider is selected. */
+        result = { statusCheckFailed: true }
       }
-      try {
-        setTwitchAuthState(unwrapActionResult(await props.api.call("twitch_login_status")))
-      } catch {
-        /* Twitch auth status is optional until that provider is selected. */
-      }
-    })()
-  }, [])
+      // Preserve any newer login, logout or manual credential check.
+      if (active) setAccount((current: any) => current === undefined ? result : current)
+    }
+    void readAccount()
+    return () => { active = false }
+  }, [livePlatform, platformAccountChecking])
 
   useEffect(() => {
     if (twitchAuthState?.pending !== true) return
@@ -1402,7 +1418,6 @@ export default function NekoLivePanel(props: PluginSurfaceProps<DashboardState>)
   const dynamicLabel = (group: string, keyPrefix: string, value: string): string => (
     panelText(t, `${keyPrefix}.${value}`, labelFallback(group, value))
   )
-  const livePlatform = String(configForm.values.live_platform || config.live_platform || "bilibili")
   const livePlatformKey = livePlatform === "douyin" ? "douyin" : livePlatform === "twitch" ? "twitch" : "bilibili"
   const modules = Array.isArray(safeState.modules) ? safeState.modules : []
   const douyinBridgeAvailable = modules.find((entry) => entry?.id === "douyin_live_ingest")?.status?.bridge_available === true
@@ -1455,17 +1470,18 @@ export default function NekoLivePanel(props: PluginSurfaceProps<DashboardState>)
     connectionState === "connected" ||
     connectionState === "receiving"
   )
-  const sessionInProgress = started || !!config.live_enabled || sessionStartAccepted
+  const sessionInProgress = started || connectPending || sessionStartAccepted
   useEffect(() => {
-    if (started || config.live_enabled) setSessionStartAccepted(false)
-    else if (
-      !connectPending &&
-      ["disconnected", "failed", "error", "auth_required", "unsupported"].includes(connectionState)
-    ) setSessionStartAccepted(false)
-  }, [started, config.live_enabled, connectPending, connectionState])
+    if (started || !connectPending) setSessionStartAccepted(false)
+  }, [started, connectPending])
   const roomInputRef = String(configForm.values.live_room_ref || configForm.values.live_room_id || configuredRoomRef || "").trim()
   const roomConfigured = !!configuredRoomRef
-  const interactionPaused = liveStateName === "paused" || String(safety.status || "") === "paused"
+  const safetyStatus = String(safety.status || "")
+  const safetyTripped = safetyStatus === "tripped"
+  const interactionPaused = safetyTripped || safetyStatus === "paused" || liveStateName === "paused"
+  const interactionStatusLabel = interactionPaused
+    ? t(safetyTripped ? "panel.safety.tripped" : "panel.safety.paused")
+    : t(config.live_enabled ? "panel.console.enabled" : "panel.console.disabled")
   const connectionFailed = !started && (
     connectionState === "error" ||
     connectionState === "failed" ||
@@ -1473,7 +1489,12 @@ export default function NekoLivePanel(props: PluginSurfaceProps<DashboardState>)
   )
   const consoleState = connectPending || connectionTransitioning ? "connecting" : connectionFailed ? "error" : started ? "live" : "ready"
   const accountReady = livePlatform === "douyin" ? douyinLoggedIn : livePlatform === "twitch" ? twitchLoggedIn : loginLoggedIn
-  const loginRequired = livePlatform === "bilibili" && !loginLoggedIn
+  const biliStatusRetry = livePlatform === "bilibili" && (biliAccount.phase === "unverified" || biliAccount.phase === "error")
+  const biliStatusChecking = livePlatform === "bilibili" && (biliAccount.phase === "idle" || biliAccount.phase === "loading")
+  const accountCheckHint = platformAccountHint || (biliStatusChecking ? t("panel.auth.checking")
+    : biliStatusRetry ? t(biliAccount.phase === "error" ? "panel.auth.checkFailed" : "panel.auth.unverified")
+    : "")
+  const loginRequired = livePlatform === "bilibili" && !loginLoggedIn && biliAccount.phase === "unauthenticated"
   const accountStartReady = livePlatform === "bilibili" ? loginLoggedIn : livePlatform === "twitch" ? twitchLoggedIn : douyinLoggedIn
   const savedCooldownSeconds = Number(config.rate_limit_seconds ?? configForm.values.rate_limit_seconds ?? 20)
   const liveSettingsReady = Boolean(String(config.live_mode || configForm.values.live_mode || "").trim()) && Number.isFinite(savedCooldownSeconds) && savedCooldownSeconds >= 0
@@ -1483,7 +1504,7 @@ export default function NekoLivePanel(props: PluginSurfaceProps<DashboardState>)
   const readinessReason = douyinUnavailable
     ? t("panel.douyinAuth.bridgeUnavailable")
     : !accountStartReady
-      ? t("panel.console.preparation.login")
+      ? accountCheckHint || t("panel.console.preparation.login")
       : !roomConfigured
         ? t(canConfirmLiveRoom ? "panel.console.preparation.confirmRoom" : "panel.console.preparation.lookupRoom")
         : !liveSettingsReady
@@ -1500,7 +1521,7 @@ export default function NekoLivePanel(props: PluginSurfaceProps<DashboardState>)
         : !roomConfigured
           ? t("panel.console.roomMissing")
           : !accountReady
-            ? t("panel.console.loginRequired")
+            ? accountCheckHint || t("panel.console.loginRequired")
             : canStart
               ? t("panel.liveStatusSummary.ready_to_stream")
               : dynamicLabel("liveStatusSummary", "panel.liveStatusSummary", liveStatusSummary)
@@ -1511,15 +1532,10 @@ export default function NekoLivePanel(props: PluginSurfaceProps<DashboardState>)
       : connectPending
         ? "info"
         : "warning"
-  const safetyStatus = String(safety.status || "")
   const showSafetyStatus = started || (!!safetyStatus && safetyStatus !== "disconnected" && safetyStatus !== "unknown")
   const accountLabel = accountReady
     ? (livePlatform === "douyin" ? (douyinNickname || douyinUid || t("panel.douyinAuth.cookieReady")) : livePlatform === "twitch" ? (twitchLogin || twitchUserId || t("panel.twitchAuth.authorized")) : (loginName || loginUid || t("panel.auth.loggedIn")))
-    : livePlatform === "bilibili" && biliAccount.phase === "unverified"
-      ? t("panel.auth.unverified")
-      : livePlatform === "bilibili" && (biliAccount.phase === "loading" || biliAccount.phase === "idle")
-        ? t("panel.auth.checking")
-        : t("panel.auth.loggedOut")
+    : accountCheckHint || t("panel.auth.loggedOut")
   const logoutError = livePlatform === "douyin" ? douyinAuthState?.logout_error
     : livePlatform === "twitch" ? twitchAuthState?.logout_error : biliAccount.logout_error
 
@@ -1635,7 +1651,9 @@ export default function NekoLivePanel(props: PluginSurfaceProps<DashboardState>)
       <Card title={t("panel.console.runtimeTitle")}>
         <Stack>
           <Text>
-            {consoleState === "live"
+            {safetyTripped ? t("panel.console.safetyTrippedHint")
+              : interactionPaused ? t("panel.liveStatusReason.manual_paused")
+              : consoleState === "live"
               ? t("panel.console.liveHint")
               : consoleState === "connecting"
                 ? t("panel.console.connectingHint")
@@ -1643,6 +1661,8 @@ export default function NekoLivePanel(props: PluginSurfaceProps<DashboardState>)
                   ? (connectionLastError || t("panel.console.errorHint"))
                   : !roomInputRef
                     ? t("panel.messages.roomRequired")
+                    : accountCheckHint
+                      ? accountCheckHint
                     : livePlatform === "douyin" && !douyinLoggedIn
                       ? t("panel.douyinAuth.cookieMissing")
                       : livePlatform === "twitch" && !twitchLoggedIn
@@ -1680,7 +1700,11 @@ export default function NekoLivePanel(props: PluginSurfaceProps<DashboardState>)
             aria-label={t("panel.console.runtimeTitle")}
             title={!started && !canStart && !connectPending ? readinessReason : undefined}
           >
-            {!started && !canStart && !connectPending ? (
+            {!started && !canStart && !connectPending && biliStatusRetry ? (
+              <Button disabled={!!authPending} tone="primary" onClick={() => { void refreshBiliStatus({ notifyToast: true }) }}>
+                {t("panel.actions.biliLoginCheck")}
+              </Button>
+            ) : !started && !canStart && !connectPending ? (
               <button
                 type="button"
                 className="neko-button"
@@ -1724,7 +1748,7 @@ export default function NekoLivePanel(props: PluginSurfaceProps<DashboardState>)
         <Stack>
           <Grid cols={4}>
             <StatCard label={t("panel.console.events")} value={<StatusBadge tone={started ? "success" : "default"} label={started ? t("panel.console.eventsReceiving") : t("panel.console.eventsWaiting")} />} />
-            <StatCard label={t("panel.console.autoInteraction")} value={config.live_enabled ? t("panel.console.enabled") : t("panel.console.disabled")} />
+            <StatCard label={t("panel.console.autoInteraction")} value={interactionStatusLabel} />
             <StatCard label={t("panel.fields.mode")} value={dynamicLabel("liveModeRole", "panel.liveModeRole", liveMode)} />
             <StatCard label={t("panel.console.recentActivity")} value={results.length ? t("panel.console.recentNow") : t("panel.console.recentNone")} />
           </Grid>
@@ -1770,7 +1794,7 @@ export default function NekoLivePanel(props: PluginSurfaceProps<DashboardState>)
               </Grid>
               <Grid cols={4}>
                 <Button tone="success" disabled={douyinUnavailable || sessionInProgress || !!authPending} onClick={douyinCookieImport}>{t("panel.actions.douyinCookieImport")}</Button>
-                <Button tone="info" disabled={!!authPending} onClick={douyinCookieStatus}>{t("panel.actions.douyinCookieStatus")}</Button>
+                <Button tone="info" disabled={!!authPending} onClick={douyinCookieStatus}>{t(platformAccountCheckFailed ? "panel.actions.biliLoginCheck" : "panel.actions.douyinCookieStatus")}</Button>
                 <Button tone="info" disabled={douyinUnavailable || sessionInProgress || !!authPending} onClick={douyinCookieValidate}>{t("panel.actions.douyinCookieValidate")}</Button>
                 <Button tone="danger" disabled={!!authPending} onClick={douyinCookieDelete}>{t("panel.actions.douyinCookieDelete")}</Button>
               </Grid>
@@ -1778,7 +1802,7 @@ export default function NekoLivePanel(props: PluginSurfaceProps<DashboardState>)
             </Stack>
           ) : livePlatform === "twitch" ? (
             <Stack>
-              <StatusBadge tone={twitchLoggedIn ? "success" : "warning"} label={twitchLoggedIn ? (twitchLogin || t("panel.twitchAuth.authorized")) : twitchAuthorizationPending ? t("panel.twitchAuth.waiting") : twitchAuthorizationValidating ? t("panel.twitchAuth.validating") : t("panel.twitchAuth.notAuthorized")} />
+              <StatusBadge tone={twitchLoggedIn ? "success" : "warning"} label={platformAccountHint || (twitchLoggedIn ? (twitchLogin || t("panel.twitchAuth.authorized")) : twitchAuthorizationPending ? t("panel.twitchAuth.waiting") : twitchAuthorizationValidating ? t("panel.twitchAuth.validating") : t("panel.twitchAuth.notAuthorized"))} />
               <Field label={t("panel.fields.twitchClientId")}>
                 <Input disabled={sessionInProgress || !!authPending || twitchAuthorizationPending || twitchLoggedIn} value={configForm.values.twitch_client_id} placeholder={t("panel.placeholders.twitchClientId")} onChange={(value) => { configForm.setField("twitch_client_id", value) }} />
               </Field>
@@ -1789,7 +1813,9 @@ export default function NekoLivePanel(props: PluginSurfaceProps<DashboardState>)
                 <Button tone="danger" disabled={sessionInProgress || !!authPending} onClick={twitchCancelAuthorization}>{t("panel.actions.twitchCancelAuthorization")}</Button>
               ) : twitchLoggedIn || twitchAuthState?.logout_error ? (
                 <Button tone="danger" disabled={!!authPending} onClick={twitchLogout}>{t("panel.actions.twitchLogout")}</Button>
-              ) : twitchAuthorizationValidating ? (
+              ) : platformAccountCheckFailed ? (
+                <Button tone="info" disabled={!!authPending} onClick={() => setTwitchAuthState(undefined)}>{t("panel.actions.biliLoginCheck")}</Button>
+              ) : platformAccountChecking || twitchAuthorizationValidating ? (
                 <Text>{t("panel.twitchAuth.validating")}</Text>
               ) : (
                 <Button tone="success" disabled={sessionInProgress || !!authPending} onClick={twitchAuthorize}>{t("panel.actions.twitchAuthorize")}</Button>
@@ -1801,6 +1827,7 @@ export default function NekoLivePanel(props: PluginSurfaceProps<DashboardState>)
                 t={t}
                 account={biliAccount}
                 qrSession={biliQr}
+                qrGenerationFailed={biliQrGenerationFailed}
                 loginDisabled={sessionInProgress || !!authPending}
                 statusCheckDisabled={!!authPending}
                 qrCheckDisabled={sessionInProgress || !!authPending}
@@ -1811,7 +1838,7 @@ export default function NekoLivePanel(props: PluginSurfaceProps<DashboardState>)
                 onCancelQr={biliCancelQr}
                 onLogout={biliLogout}
               />
-              {!loginLoggedIn ? (
+              {biliAccount.phase === "unauthenticated" && !biliQr ? (
                 <Alert tone="info">{t("panel.console.loginPrimaryHint")}</Alert>
               ) : null}
             </Stack>
@@ -2167,7 +2194,7 @@ export default function NekoLivePanel(props: PluginSurfaceProps<DashboardState>)
       <Stack gap={12}>
         <Text>{t("panel.interaction.currentDecision.subtitle")}</Text>
         <Grid cols={4}>
-          <StatCard label={t("panel.interaction.currentDecision.latestEvent")} value={latestResult ? latestEventLabel(latestResult) : t("panel.interaction.currentDecision.noResult")} />
+          <StatCard label={t("panel.interaction.currentDecision.latestEvent")} value={latestResult ? latestEventLabel(latestResult, t) : t("panel.interaction.currentDecision.noResult")} />
           <StatCard label={t("panel.interaction.currentDecision.route")} value={<StatusBadge tone={interactionRouteTone(latestRoute)} label={interactionRouteLabel(latestRoute, t)} />} />
           <StatCard label={t("panel.interaction.currentDecision.eventSignal")} value={<StatusBadge tone={eventSignalTone(latestEventSignal)} label={eventSignalLabel(latestEventSignal, t)} />} />
           <StatCard label={t("panel.interaction.currentDecision.lastResult")} value={`${latestResultStatus} / ${latestLatency}`} />
@@ -3092,7 +3119,7 @@ export default function NekoLivePanel(props: PluginSurfaceProps<DashboardState>)
           <StatusBadge tone={queueSize > 0 ? "warning" : "default"} label={`${t("panel.stats.queue")} · ${queueSize}/${queueLimit}`} />
         </ToolbarGroup>
         <ToolbarGroup>
-          {started ? (
+          {started || interactionPaused ? (
             <Button tone={interactionPaused ? "primary" : "warning"} disabled={!!simpleActionPending} onClick={() => callSimple(interactionPaused ? "resume_roast" : "pause_roast")}>
               {interactionPaused ? t("panel.actions.resume") : t("panel.actions.pause")}
             </Button>

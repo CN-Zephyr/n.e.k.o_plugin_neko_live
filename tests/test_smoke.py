@@ -1477,7 +1477,7 @@ def test_panel_live_session_controls_are_transition_safe_and_refresh_aware() -> 
     for panel_name in ("panel.tsx", "panel_compat.tsx"):
         source = (root / "ui" / panel_name).read_text(encoding="utf-8")
         assert 'const connectionTransitioning = ["connecting", "authenticating", "reconnecting"]' in source
-        assert "const sessionInProgress = started || !!config.live_enabled || sessionStartAccepted" in source
+        assert "const sessionInProgress = started || connectPending || sessionStartAccepted" in source
         assert "if (startAccepted) setSessionStartAccepted(true)" in source
         assert 'dialog === "room" && sessionInProgress' in source
         assert "disabled={sessionInProgress || consoleSaving || !!authPending}" in source

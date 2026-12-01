@@ -359,11 +359,28 @@ export function eventSignalLabel(signal: string, t: (key: string) => string): st
   return t("panel.eventSignal.unknown")
 }
 
-export function latestEventLabel(result: any): string {
+export function sessionEventLabel(t: (key: string) => string, value: any): string {
+  const kind = String(value || "unknown")
+  const key = `panel.audience.event.${kind === "super_chat" || kind === "sc" ? "superChat" : kind}`
+  const label = t(key)
+  return label && label !== key ? label : t("panel.audience.event.unknown")
+}
+
+export function latestEventLabel(result: any, t: (key: string) => string): string {
   const event = (result && result.event) || {}
   const identity = (result && result.identity) || {}
-  const who = String(identity.nickname || event.nickname || event.uid || "-")
+  const who = String(identity.nickname || event.nickname || event.uid || "").trim()
+  const kind = event.event_type
+  const parts = [who, sessionEventLabel(t, kind)].filter(Boolean)
   const text = String(event.danmaku_text || "").trim()
-  if (text) return `${who}: ${text}`
-  return who
+  if (kind === "gift") {
+    const name = event.gift_name || event.support_gift_name
+    const gift = name || (event.gift_id ? `#${event.gift_id}` : "")
+    const count = event.gift_count || event.support_gift_num
+    const quantity = Number.isSafeInteger(count) && count > 0 ? `×${count}` : ""
+    parts.push([gift, quantity].filter(Boolean).join(" ") || text)
+  } else if (text && !["entry", "like", "follow"].includes(kind)) {
+    parts.push(text)
+  }
+  return parts.filter(Boolean).join(" · ")
 }
