@@ -46,6 +46,9 @@ class SafetyGuard:
     _output_failures: list[float] = field(default_factory=list)
     _last_output_at: float = 0.0
     _last_support_output_at: float = 0.0
+    _gift_thanks: safety_guard_cooldown.GiftThanksWindow = field(
+        default_factory=safety_guard_cooldown.GiftThanksWindow, repr=False
+    )
     _queue_generation: int = 0
     _event_tasks: dict[asyncio.Task[Any], int] = field(default_factory=dict, repr=False)
     _capacity_waiters: dict[asyncio.Task[Any], int] = field(default_factory=dict, repr=False)
@@ -69,6 +72,7 @@ class SafetyGuard:
         self._output_failures.clear()
         self._last_output_at = 0.0
         self._last_support_output_at = 0.0
+        self._gift_thanks.clear()
         self.clear_queue()
         self.audit.record("safety_resumed", "safety guard reset", level="info")
 
@@ -89,6 +93,8 @@ class SafetyGuard:
     def set_connected(self, connected: bool) -> None:
         if not connected:
             self._viewer_inputs.clear()
+            self._gift_thanks.clear()
+            self._last_support_output_at = 0.0
         self.connected = bool(connected)
         self._capacity_changed.set()
 

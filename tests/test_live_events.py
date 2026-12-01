@@ -2184,6 +2184,29 @@ def test_support_event_uses_priority_cooldown_lane():
     assert second_gift.reason == "support event rate limited"
 
 
+def test_gift_burst_keeps_viewers_rooms_sessions_and_milestones_independent(monkeypatch):
+    from plugin.plugins.neko_live.core import safety_guard_cooldown
+
+    guard = SafetyGuard(LiveConfig(rate_limit_seconds=0), _FakeAudit())
+    monkeypatch.setattr(safety_guard_cooldown, "time", SimpleNamespace(monotonic=lambda: 100.0))
+
+    def allowed(uid="1", room="42", generation=1, kind="gift"):
+        event = ViewerEvent(uid=uid, source="live_danmaku", raw={
+            "event_type": kind, "room_ref": room, "_live_session_generation": generation,
+        })
+        return guard.before_output(event).allowed
+
+    assert allowed()
+    assert not allowed()
+    assert allowed(uid="2")
+    assert allowed(room="43")
+    assert allowed(generation=2)
+    assert allowed(kind="super_chat") and allowed(kind="guard")
+    guard.set_connected(False)
+    guard.set_connected(True)
+    assert allowed()
+
+
 def test_super_chat_and_guard_do_not_share_gift_cooldown():
     audit = _FakeAudit()
     guard = SafetyGuard(LiveConfig(rate_limit_seconds=30), audit)

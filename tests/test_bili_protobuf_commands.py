@@ -7,8 +7,10 @@
 from __future__ import annotations
 
 import base64
+from types import SimpleNamespace
 
 import pytest
+from plugin.plugins.neko_live.core import safety_guard_cooldown
 from plugin.plugins.neko_live.modules.bili_live_ingest import BiliLiveIngestModule
 from plugin.plugins.neko_live.modules.bili_live_ingest.danmaku_core import DanmakuListener
 from plugin.plugins.neko_live.modules.bili_live_ingest.livedanmaku import LiveDanmaku
@@ -122,6 +124,40 @@ async def test_send_gift_v2_dispatches_as_send_gift_with_support_metadata():
     assert live_event.type == "gift"
 
 
+@pytest.mark.parametrize(("ids", "expected"), [
+    ({"provider_event_id": "", "msg_id": "  ", "tid": "txn-9"}, "txn-9"),
+    ({"provider_event_id": True, "msg_id": ["bad"], "tid": 19}, "19"),
+    ({"provider_event_id": "cookie=private", "tid": "txn-8"}, "txn-8"),
+    ({"provider_event_id": "evt-1", "msg_id": "msg-1", "tid": "txn-1"}, "evt-1"),
+    ({"provider_event_id": "cookie=private", "rnd": "shared"}, ""),
+    ({"rnd": "legacy-7"}, "legacy-7"),
+])
+async def test_legacy_gift_delivery_id_matches_rich_and_dictionary_callbacks(ids, expected):
+    ingest = BiliLiveIngestModule()
+    seen = []
+    listener = DanmakuListener(room_id=100, callbacks={"on_event": lambda cmd, event: seen.append(event)})
+    data = {"uid": 42, "giftId": 7, "giftName": "Flower", "num": 1, **ids}
+    await listener._dispatch_message("SEND_GIFT", {"data": data})
+    rich, = seen
+    assert rich.provider_event_id == expected
+    for event in (rich, data):
+        payload = ingest._to_live_event("SEND_GIFT", event).payload
+        assert payload.get("provider_event_id", "") == expected
+
+
+async def test_send_gift_v2_items_without_tid_do_not_use_shared_field_12_for_delivery():
+    ingest = BiliLiveIngestModule()
+    events = []
+    listener = DanmakuListener(room_id=100, callbacks={
+        "on_event": lambda cmd, event: events.append(ingest._to_live_event(cmd, event)),
+    })
+    packet = _send_gift_v2(_gift_item("Flower", 1, 100, "gold", ""), _gift_item("Star", 1, 100, "gold", ""))
+    await listener._dispatch_message("SEND_GIFT_V2", packet)
+    assert len(events) == 2
+    assert all("provider_event_id" not in event.payload for event in events)
+    assert not any(ingest._is_duplicate_support_event(event) for event in events)
+
+
 async def test_id_only_gift_reaches_support_and_dashboard(runtime):
     runtime.config.live_enabled = True
     runtime.config.live_mode = "solo_stream"
@@ -157,6 +193,38 @@ async def test_id_only_gift_reaches_support_and_dashboard(runtime):
             assert latest["event"] == public_event
         else:
             assert (result.status, result.reason) == ("skipped", "support event rate limited")
+
+
+@pytest.mark.parametrize("chat_cooldown", [0, 20])
+async def test_distinct_single_gifts_keep_their_receipts_but_share_one_thanks(runtime, monkeypatch, chat_cooldown):
+    runtime.config.live_enabled = True
+    runtime.config.live_mode = "solo_stream"
+    runtime.config.dry_run = False
+    runtime.config.rate_limit_seconds = chat_cooldown
+    runtime.safety_guard.set_connected(True)
+    now = 100.0
+    monkeypatch.setattr(safety_guard_cooldown, "time", SimpleNamespace(monotonic=lambda: now))
+    ingest = BiliLiveIngestModule()
+    ingest.ctx = runtime
+    runtime.bili_live_ingest = ingest
+    ingest._room_id = 100
+    runtime._accepting_live_events = True
+    receipts = []
+    runtime.event_bus.subscribe("gift", lambda event: receipts.append(event.payload["provider_event_id"]))
+    listener = DanmakuListener(room_id=100, callbacks={"on_event": ingest._on_live_event})
+    support = runtime.live_support_events
+    await support.setup(runtime)
+    try:
+        for i, now in enumerate([100, 103, 109, 115, 125]):
+            packet = _send_gift_v2(_gift_item("Flower", 1, 100, "gold", f"single-{i}"))
+            await listener._dispatch_message("SEND_GIFT_V2", packet)
+            await listener._dispatch_message("SEND_GIFT_V2", packet)
+            await support._scheduler.wait_idle()
+            assert len(runtime.plugin.pushed_messages) == (2 if i == 4 else 1)
+        assert receipts == [f"single-{i}" for i in range(5)]
+        assert support.status()["dispatch_pipeline_result_skipped_count"] == 3
+    finally:
+        await support.teardown()
 
 
 async def test_interact_word_v2_dispatches_entry_and_follow():

@@ -24,6 +24,7 @@ from ..live_events.provider_event import (
     event_support_fields,
 )
 from .browser_headers import BROWSER_USER_AGENT
+from .support_event_id import support_event_id
 
 SUPPORT_EVENT_DEDUPE_SECONDS = 0.35
 SUPPORT_EVENT_DEDUPE_LIMIT = 4096
@@ -78,7 +79,7 @@ class BiliLiveIngestModule(BaseModule):
         self._room_status_ttl: float = 60.0
         self._last_event_at: float = 0.0
         self._last_event_type: str = ""
-        self._recent_support_event_keys: OrderedDict[str, float] = OrderedDict()
+        self._recent_support_event_keys: OrderedDict[tuple[str, str | None], float] = OrderedDict()
 
     async def teardown(self) -> None:
         await self.stop_listening()
@@ -414,6 +415,7 @@ class BiliLiveIngestModule(BaseModule):
             payload["event_label"] = self._event_label(event_type, text)
             payload["raw_type"] = normalized_cmd
             if is_typed_support:
+                payload.pop("provider_event_id", None)
                 payload.update(self._typed_support_fields(normalized_cmd, event))
             self._annotate_presence(payload, event, event_type)
             return LiveEvent(type=event_type, uid=uid, payload=payload, source="live", ts=time.time(), raw=payload)
@@ -521,7 +523,7 @@ class BiliLiveIngestModule(BaseModule):
             "support_verified": True,
             "support_evidence": "bilibili_typed_command",
             "provider_event_type": normalized_cmd,
-            "provider_event_id": value("provider_event_id", "msg_id", "tid", "id", "rnd"),
+            "provider_event_id": support_event_id(value),
             "provider_timestamp_ms": value("provider_timestamp_ms"),
             "combo_id": value("combo_id", "batch_combo_id"),
             "combo_count": value("combo_count", "combo_num"),
@@ -544,19 +546,35 @@ class BiliLiveIngestModule(BaseModule):
                 break
             self._recent_support_event_keys.popitem(last=False)
         key = self._support_event_key(live_event)
-        if not key:
-            return False
         last_seen = self._recent_support_event_keys.get(key)
         if last_seen is not None and 0 <= now - last_seen <= SUPPORT_EVENT_DEDUPE_SECONDS:
             return True
-        self._recent_support_event_keys[key] = now
+        fingerprint, gift_id = key
+        duplicate = False
+        seen_at = now
+        if gift_id:
+            # Bind a matching ID-less delivery to its first rich callback, once.
+            first_seen = self._recent_support_event_keys.pop((fingerprint, ""), None)
+            if first_seen is not None and 0 <= now - first_seen <= SUPPORT_EVENT_DEDUPE_SECONDS:
+                seen_at = first_seen
+                duplicate = True
+            # A name-only legacy callback may follow any catalog item with this fingerprint.
+            name_key = (fingerprint, None)
+            self._recent_support_event_keys[name_key] = seen_at
+            self._recent_support_event_keys.move_to_end(name_key)
+        elif gift_id == "":
+            known_seen = self._recent_support_event_keys.get((fingerprint, None))
+            if known_seen is not None and 0 <= now - known_seen <= SUPPORT_EVENT_DEDUPE_SECONDS:
+                return True
+        self._recent_support_event_keys[key] = seen_at
         self._recent_support_event_keys.move_to_end(key)
         while len(self._recent_support_event_keys) > SUPPORT_EVENT_DEDUPE_LIMIT:
             self._recent_support_event_keys.popitem(last=False)
-        return False
+        return duplicate
 
     @staticmethod
-    def _support_event_key(live_event: LiveEvent) -> str:
+    def _support_event_key(live_event: LiveEvent) -> tuple[str, str | None]:
+        """Return the delivery fingerprint and catalog ID; an empty ID marks a legacy gift."""
         raw = live_event.raw
         payload = live_event.payload if isinstance(live_event.payload, dict) else {}
         support_fields = event_support_fields(payload)
@@ -572,8 +590,8 @@ class BiliLiveIngestModule(BaseModule):
                         str(payload.get("gift_value") or 0)[:32],
                         "end" if support_fields.get("combo_end") is True else "progress",
                     )
-                )
-            return f"provider|{provider_event_id}"
+                ), None
+            return f"provider|{provider_event_id}", None
         gift = getattr(raw, "gift", None) if raw is not None else None
         command = BiliLiveIngestModule._normalize_cmd(
             payload.get("raw_cmd") or payload.get("cmd") or payload.get("raw_type") or ""
@@ -587,9 +605,9 @@ class BiliLiveIngestModule(BaseModule):
                 or getattr(raw, "text", "")
                 or ""
             )
-            return "|".join(part.strip()[:80] for part in (live_event.type, command, uid, text))
+            return "|".join(part.strip()[:80] for part in (live_event.type, command, uid, text)), None
         gift_name = payload.get("gift_name") or payload.get("giftName") or getattr(gift, "gift_name", "")
-        gift_id = payload.get("gift_id") or getattr(gift, "gift_id", 0)
+        gift_id = payload.get("gift_id") or payload.get("giftId") or getattr(gift, "gift_id", 0)
         parts = [
             live_event.type,
             command,
@@ -610,7 +628,8 @@ class BiliLiveIngestModule(BaseModule):
                 or ""
             ),
         ]
-        return "|".join(part.strip()[:80] for part in parts)
+        fingerprint = "|".join(part.strip()[:80] for part in parts)
+        return fingerprint, (str(gift_id or "")[:80] if live_event.type == "gift" else None)
 
     @staticmethod
     def _event_label(event_type: str, text: str) -> str:

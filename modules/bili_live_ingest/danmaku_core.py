@@ -24,6 +24,7 @@ from typing import Any, Callable, Dict, Optional
 from urllib.parse import urlencode
 
 from .browser_headers import BROWSER_USER_AGENT
+from .support_event_id import support_event_id
 
 # ── WBI 签名常量 ──────────────────────────────────────────────────
 # 重排映射表（固定不变）
@@ -848,9 +849,7 @@ class DanmakuListener:
                     return value
             return None
 
-        provider_event_id = scalar("provider_event_id", "msg_id", "tid", "id", "rnd")
-        if provider_event_id is not None:
-            event.provider_event_id = str(provider_event_id).strip()
+        event.provider_event_id = support_event_id(inner.get)
         combo_id = scalar("combo_id", "batch_combo_id")
         if combo_id is not None:
             event.combo_id = str(combo_id).strip()

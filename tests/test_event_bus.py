@@ -241,6 +241,23 @@ def test_support_dedupe_duplicate_does_not_extend_window():
     assert module._is_duplicate_support_event(after_window) is False
 
 
+def test_gift_catalog_ids_distinguish_same_name_and_preserve_legacy_replays():
+    def receive(module, catalog_id, at):
+        payload = {"cmd": "SEND_GIFT", "gift_name": "Small Heart", "num": 1, "total_coin": 100}
+        if catalog_id is not None:
+            payload["gift_id"] = catalog_id
+        return module._is_duplicate_support_event(LiveEvent(type="gift", uid="9", payload=payload, ts=at))
+
+    module = BiliLiveIngestModule()
+    assert not receive(module, None, 100.0)
+    assert receive(module, 42, 100.05)  # The legacy callback and its rich counterpart.
+    assert not receive(module, 84, 100.10)
+    assert receive(module, 42, 100.15)
+    assert receive(module, None, 100.20)
+    assert not receive(module, 42, 100.36)  # Replays did not extend the first delivery's lifetime.
+    assert receive(module, 84, 100.37)
+
+
 def test_support_dedupe_prefers_provider_event_id_over_content_fingerprint():
     module = BiliLiveIngestModule()
     common = {
