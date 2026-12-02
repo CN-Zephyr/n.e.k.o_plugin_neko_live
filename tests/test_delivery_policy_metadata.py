@@ -88,6 +88,7 @@ def test_co_stream_milestone_support_expires_and_drops_on_interrupt():
 
 def test_co_stream_high_value_gift_uses_the_same_no_retry_policy():
     event = _support_event(event_type="gift", gift_value=20000)
+    event.raw["gift_coin_type"] = "gold"
     request = _support_request(event)
 
     assert request.metadata["support_event_tier"] == "high"

@@ -380,7 +380,7 @@ async def test_handle_live_payload_accepts_signal_gift_count_and_value(runtime: 
     latest = runtime.recent_results[-1]
     assert latest["response_module"] == "live_support_events"
     assert latest["support_event_type"] == "gift"
-    assert latest["support_event_tier"] == "high"
+    assert latest["support_event_tier"] == "light"
     assert latest["event"]["gift_count"] == 2
     assert latest["event"]["gift_value"] == 12000
 

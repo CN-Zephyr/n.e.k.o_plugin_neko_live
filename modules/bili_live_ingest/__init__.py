@@ -911,6 +911,12 @@ def _public_normalized_raw(payload: dict[str, Any]) -> dict[str, Any]:
 
     raw.update(event_signal_fields(payload))
     raw.update(event_support_fields(payload))
+    burst_items = payload.get("gift_burst_items")
+    if raw.get("event_type") == "gift" and raw.get("support_evidence") == "bilibili_typed_command" and isinstance(burst_items, tuple):
+        raw["gift_burst_items"] = tuple(
+            (public_text(item[0], max_len=40), _safe_non_negative_int(item[1]))
+            for item in burst_items[:3] if isinstance(item, tuple) and len(item) == 2
+        )
 
     provider_event_id = event_provider_event_id(payload)
     if provider_event_id:

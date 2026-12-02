@@ -65,7 +65,8 @@ def before_output_cooldown(
             or now - last_support >= SUPPORT_EVENT_COOLDOWN_SECONDS
         )
         allowed = room_ready
-        if event.uid:
+        # The scheduler has already grouped independent gifts in this round.
+        if event.uid and "gift_burst_items" not in event.raw:
             room = str(
                 event.raw.get("room_ref") or event.raw.get("room_id")
                 or guard.config.live_room_ref or guard.config.live_room_id

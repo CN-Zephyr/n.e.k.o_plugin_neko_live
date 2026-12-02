@@ -11,6 +11,7 @@ from types import SimpleNamespace
 
 import pytest
 from plugin.plugins.neko_live.core import safety_guard_cooldown
+from plugin.plugins.neko_live.modules import live_support_events
 from plugin.plugins.neko_live.modules.bili_live_ingest import BiliLiveIngestModule
 from plugin.plugins.neko_live.modules.bili_live_ingest.danmaku_core import DanmakuListener
 from plugin.plugins.neko_live.modules.bili_live_ingest.livedanmaku import LiveDanmaku
@@ -195,8 +196,43 @@ async def test_id_only_gift_reaches_support_and_dashboard(runtime):
             assert (result.status, result.reason) == ("skipped", "support event rate limited")
 
 
+@pytest.mark.parametrize(("coin_type", "tier"), [("gold", "high"), ("silver", "light"), ("", "light")])
+async def test_gift_thanks_keep_quantity_and_hide_raw_value(runtime, monkeypatch, coin_type, tier):
+    monkeypatch.setattr(live_support_events, "GIFT_BURST_IDLE_SECONDS", 0.02)
+    runtime.config.live_enabled = True
+    runtime.config.live_mode = "solo_stream"
+    runtime.config.dry_run = False
+    runtime.safety_guard.set_connected(True)
+    ingest = BiliLiveIngestModule()
+    ingest.ctx = runtime
+    ingest._room_id = 100
+    runtime.bili_live_ingest = ingest
+    runtime._accepting_live_events = True
+    results = []
+    runtime.event_bus.subscribe("gift", lambda event: results.append(event.payload))
+    listener = DanmakuListener(room_id=100, callbacks={"on_event": ingest._on_live_event})
+    support = runtime.live_support_events
+    await support.setup(runtime)
+    try:
+        packet = _send_gift_v2(_gift_item("Flower", 3, 123456, coin_type, "receipt"))
+        await listener._dispatch_message("SEND_GIFT_V2", packet)
+        await support._scheduler.wait_idle()
+        [event] = results
+        assert (event["gift_count"], event["gift_value"]) == (3, 123456)
+        [message] = runtime.plugin.pushed_messages
+        delivered = message["parts"][0]["text"]
+        assert "support_label: Flower" in delivered
+        assert "gift_num: 3" in delivered
+        assert "gift_total_coin" not in delivered
+        assert "123456" not in delivered
+        assert f"support_tier: {tier}" in delivered
+    finally:
+        await support.teardown()
+
+
 @pytest.mark.parametrize("chat_cooldown", [0, 20])
 async def test_distinct_single_gifts_keep_their_receipts_but_share_one_thanks(runtime, monkeypatch, chat_cooldown):
+    monkeypatch.setattr(live_support_events, "GIFT_BURST_IDLE_SECONDS", 0.03)
     runtime.config.live_enabled = True
     runtime.config.live_mode = "solo_stream"
     runtime.config.dry_run = False
@@ -215,14 +251,27 @@ async def test_distinct_single_gifts_keep_their_receipts_but_share_one_thanks(ru
     support = runtime.live_support_events
     await support.setup(runtime)
     try:
-        for i, now in enumerate([100, 103, 109, 115, 125]):
+        for i in range(4):
             packet = _send_gift_v2(_gift_item("Flower", 1, 100, "gold", f"single-{i}"))
             await listener._dispatch_message("SEND_GIFT_V2", packet)
             await listener._dispatch_message("SEND_GIFT_V2", packet)
-            await support._scheduler.wait_idle()
-            assert len(runtime.plugin.pushed_messages) == (2 if i == 4 else 1)
-        assert receipts == [f"single-{i}" for i in range(5)]
-        assert support.status()["dispatch_pipeline_result_skipped_count"] == 3
+        assert not runtime.plugin.pushed_messages
+        await support._scheduler.wait_idle()
+        [message] = runtime.plugin.pushed_messages
+        assert "gift_num: 4" in message["parts"][0]["text"]
+        now += 4
+        packet = _send_gift_v2(
+            _gift_item("Flower", 1, 100, "gold", "single-4"),
+            _gift_item("Star", 2, 20, "silver", "single-5"),
+        )
+        await listener._dispatch_message("SEND_GIFT_V2", packet)
+        await support._scheduler.wait_idle()
+        assert len(runtime.plugin.pushed_messages) == 2
+        mixed_prompt = runtime.plugin.pushed_messages[1]["parts"][0]["text"]
+        assert "gift_num: 3" in mixed_prompt
+        assert "Gift breakdown: Flower ×1, Star ×2" in mixed_prompt
+        assert receipts == [f"single-{i}" for i in range(6)]
+        assert support.status()["queue_aggregated_count"] == 4
     finally:
         await support.teardown()
 

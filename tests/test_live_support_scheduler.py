@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import asyncio
+from types import SimpleNamespace
 
 import pytest
 from plugin.plugins.neko_live.modules.live_support_events import scheduler as scheduler_module
@@ -188,6 +189,99 @@ def _combo_payload(event_id: str, count: int, *, combo_end: bool = False) -> dic
         "combo_end": combo_end,
         "gift_count": count,
     }
+
+
+@pytest.mark.asyncio
+async def test_bilibili_burst_counts_distinct_gifts_while_paid_messages_can_go_first():
+    dispatched = []
+
+    async def dispatch(payload):
+        dispatched.append(payload)
+
+    scheduler = SupportEventScheduler(dispatch=dispatch, gift_burst_idle_seconds=0.02)
+    gift = {**_payload("one", value=20, coin_type="silver"), "gift_count": 2, "gift_id": 1}
+    assert scheduler.submit(gift)
+    assert not scheduler.submit(gift)
+    assert scheduler.submit({**gift, "provider_event_id": "two", "gift_count": 1})
+    assert scheduler.submit({
+        **gift, "provider_event_id": "three", "gift_name": "Flower", "gift_id": 2,
+        "gift_count": 1, "coin_type": "gold", "gift_value": 1500,
+    })
+    assert scheduler.submit({**_payload("paid"), "event_type": "super_chat"})
+    await scheduler.wait_idle()
+    paid, burst = dispatched
+    assert paid["event_type"] == "super_chat"
+    assert burst["gift_burst_items"] == (("Heart", 3), ("Flower", 1))
+    assert burst["gift_count"] == 4
+    assert (burst["coin_type"], burst["gift_value"]) == ("gold", 1500)
+    await scheduler.close()
+
+
+@pytest.mark.asyncio
+async def test_clear_pending_retires_bilibili_gift_burst():
+    dispatched = []
+
+    async def dispatch(payload):
+        dispatched.append(payload)
+
+    scheduler = SupportEventScheduler(dispatch=dispatch, gift_burst_idle_seconds=3)
+    gift = {**_payload("one"), "gift_count": 1}
+    assert scheduler.submit(gift)
+    scheduler.clear_pending()
+    await scheduler.wait_idle()
+    assert not scheduler.submit(gift)
+    assert dispatched == []
+    await scheduler.close()
+
+
+@pytest.mark.asyncio
+async def test_bilibili_burst_deadline_is_bounded_and_replay_does_not_extend_it(monkeypatch):
+    now = 100.0
+    monkeypatch.setattr(scheduler_module, "time", SimpleNamespace(monotonic=lambda: now))
+
+    async def dispatch(_payload):
+        pytest.fail("The burst should be cancelled before dispatch")
+
+    scheduler = SupportEventScheduler(dispatch=dispatch, gift_burst_idle_seconds=3)
+    gift = {**_payload("first"), "gift_count": 1}
+    assert scheduler.submit(gift)
+    key, = scheduler._combo_deadlines
+    assert scheduler._combo_deadlines[key] == 103
+    now = 102.5
+    assert not scheduler.submit(gift)
+    assert scheduler._combo_deadlines[key] == 103
+    for index, now in enumerate((102.7, 105.5, 107.5)):
+        assert scheduler.submit({**gift, "provider_event_id": f"next-{index}"})
+    assert scheduler._combo_deadlines[key] == 108
+    assert len(scheduler._combo_tasks) == 1
+    await scheduler.close()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("native_arrives_first", [False, True])
+async def test_linked_delivery_and_native_combo_share_one_acknowledgement(native_arrives_first):
+    dispatched = []
+
+    async def dispatch(payload):
+        dispatched.append(payload)
+
+    scheduler = SupportEventScheduler(dispatch=dispatch, gift_burst_idle_seconds=0.02)
+    native = {**_combo_payload("native", 2), "gift_value": 2000}
+    delivery = {**_payload("delivery", value=1000, coin_type="gold"), "combo_id": "combo-1", "gift_count": 1}
+    if native_arrives_first:
+        assert scheduler.submit(native)
+    assert scheduler.submit(delivery)
+    assert not scheduler.submit(delivery)
+    assert scheduler.submit({**delivery, "provider_event_id": "delivery-2"})
+    if not native_arrives_first:
+        # A cumulative count matching the independently received total is already covered.
+        assert not scheduler.submit(native)
+    assert scheduler.submit({**native, "combo_end": True})
+    await scheduler.wait_idle()
+    [result] = dispatched
+    assert (result["gift_count"], result["gift_value"]) == (2, 2000)
+    assert not scheduler.submit({**delivery, "provider_event_id": "late"})
+    await scheduler.close()
 
 
 @pytest.mark.asyncio
@@ -1286,5 +1380,7 @@ async def test_combo_final_totals_reach_support_request():
     await scheduler.close()
     assert len(requests) == 1
     context = LiveSupportEventsModule._support_context(requests[0].event)
-    assert context["gift_num"] == "12" and context["gift_total_coin"] == "12000"
+    assert context["gift_num"] == "12"
+    assert requests[0].event.raw["gift_value"] == 12000
+    assert "12000" not in requests[0].prompt_text
     assert context["tier"] == "high"

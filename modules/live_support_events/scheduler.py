@@ -17,6 +17,11 @@ _PIPELINE_RESULT_STATUSES = (
     "failed",
     "unknown",
 )
+GIFT_BURST_IDLE_SECONDS = 3.0
+GIFT_BURST_MAX_SECONDS = 8.0
+_GIFT_BURST = "gift_burst"
+_GIFT_COMBO = "gift_combo"
+_MAX_SPOKEN_GIFT_KINDS = 3
 
 
 class SupportPriority(IntEnum):
@@ -45,8 +50,14 @@ def classify_support_priority(payload: dict[str, Any]) -> SupportPriority:
     event_type = str(payload.get("event_type") or "").strip().lower()
     if event_type in {"super_chat", "guard"}:
         return SupportPriority.MILESTONE
-    if event_type != "gift" or str(payload.get("coin_type") or "").lower() != "gold":
+    coin_type = payload.get("coin_type") or payload.get("gift_coin_type")
+    if event_type != "gift" or str(coin_type or "").strip().lower() != "gold":
         return SupportPriority.LIGHT
+    return classify_gift_value(payload)
+
+
+def classify_gift_value(payload: dict[str, Any]) -> SupportPriority:
+    """Compare an amount after the caller has established its provider units."""
     value = payload.get("gift_value", payload.get("gift_total_coin", 0))
     try:
         total_coin = int(value or 0)
@@ -67,6 +78,7 @@ class SupportEventScheduler:
         audit: Any = None,
         queue_limit: int = 64,
         combo_idle_seconds: float = 1.0,
+        gift_burst_idle_seconds: float = 0.0,
         finalized_combo_seconds: float = 600.0,
         finalized_combo_limit: int = 4096,
         processed_id_seconds: float = 600.0,
@@ -77,8 +89,11 @@ class SupportEventScheduler:
         self._queue_limit = max(1, min(100, int(queue_limit)))
         self._combo_limit = self._queue_limit
         self._combo_idle_seconds = max(0.0, float(combo_idle_seconds))
+        self._gift_burst_idle_seconds = max(0.0, min(GIFT_BURST_MAX_SECONDS, gift_burst_idle_seconds))
         self._queue: list[tuple[int, int, _DispatchTask]] = []
         self._combos: dict[tuple[str, ...], dict[str, Any]] = {}
+        self._combo_delivery_totals: dict[tuple[str, ...], tuple[int, int]] = {}
+        self._gift_bursts: dict[tuple[str, ...], tuple[float, dict[tuple[str, str], int]]] = {}
         self._combo_deadlines: dict[tuple[str, ...], float] = {}
         self._combo_tasks: dict[tuple[str, ...], asyncio.Task[None]] = {}
         self._finalized_combos: OrderedDict[tuple[str, ...], float] = OrderedDict()
@@ -142,17 +157,90 @@ class SupportEventScheduler:
             self._dropped_count += 1
             return False
         item = dict(payload)
-        if self._combo_key(item) is not None:
-            return self._submit_combo(item)
+        combo_key = self._combo_key(item)
+        linked_delivery = self._is_linked_gift_delivery(item)
+        if combo_key is not None and not linked_delivery:
+            return self._submit_combo(combo_key, item)
         event_id = str(item.get("provider_event_id") or "").strip()
         if event_id:
             self._prune_processed_ids(time.monotonic())
             if event_id in self._processed_ids:
                 return False
-        accepted = self._enqueue(item)
+        if combo_key is not None:
+            accepted = self._submit_combo(combo_key, item, linked_delivery=True)
+        else:
+            burst_key = self._gift_burst_key(item) if self._gift_burst_idle_seconds else None
+            accepted = self._submit_gift_burst(burst_key, item) if burst_key is not None else self._enqueue(item)
         if accepted and event_id:
             self._remember_event_id(event_id)
         return accepted
+
+    @staticmethod
+    def _gift_burst_key(item: dict[str, Any]) -> tuple[str, ...] | None:
+        if (
+            item.get("event_type") != "gift"
+            or item.get("support_verified") is not True
+            or item.get("support_evidence") != "bilibili_typed_command"
+            or item.get("provider_event_type") != "SEND_GIFT"
+            or item.get("combo_id")
+        ):
+            return None
+        room = str(item.get("room_ref") or item.get("room_id") or "")
+        uid = str(item.get("uid") or "")
+        if not room or not uid:
+            return None
+        return (_GIFT_BURST, room, uid, str(item.get("_live_session_generation") or 0))
+
+    def _submit_gift_burst(self, key: tuple[str, ...], item: dict[str, Any]) -> bool:
+        now = time.monotonic()
+        state = self._gift_bursts.get(key)
+        if state is None:
+            if len(self._combos) >= self._combo_limit:
+                self._dropped_count += 1
+                return False
+            state = (now, {})
+            self._gift_bursts[key] = state
+            self._combos[key] = item
+        else:
+            self._aggregated_count += 1
+        first_seen, items = state
+        current = self._combos[key]
+        name = str(item.get("gift_name") or "").strip()
+        identity = (str(item.get("gift_id") or name), name)
+        count = self._non_negative_int(item.get("gift_count", item.get("gift_num")))
+        if identity in items:
+            items[identity] += count
+        elif len(items) <= _MAX_SPOKEN_GIFT_KINDS:
+            items[identity] = count
+
+        prior_count = 0 if current is item else self._non_negative_int(current["gift_count"])
+        current["gift_count"] = current["gift_num"] = prior_count + count
+        coin_type = item.get("coin_type")
+        value = self._non_negative_int(item.get("gift_value", item.get("gift_total_coin")))
+        if current is item:
+            current["gift_value"] = value
+        elif coin_type and current.get("coin_type") == coin_type:
+            current["gift_value"] += value
+        elif coin_type == "gold":
+            current["coin_type"], current["gift_value"] = coin_type, value
+        elif current.get("coin_type") != "gold":
+            current.pop("coin_type", None)
+            current["gift_value"] = 0
+        current["gift_total_coin"] = current["gift_value"]
+        self._wait_for_gift(key, min(now + self._gift_burst_idle_seconds, first_seen + GIFT_BURST_MAX_SECONDS))
+        return True
+
+    def _enqueue_gift_burst(self, key: tuple[str, ...], payload: dict[str, Any]) -> None:
+        _, items = self._gift_bursts.pop(key)
+        payload.pop("provider_event_id", None)
+        payload["gift_burst_items"] = tuple(
+            (name, count) for (_, name), count in items.items()
+        ) if len(items) <= _MAX_SPOKEN_GIFT_KINDS else ()
+        if len(items) > 1:
+            payload.pop("gift_id", None)
+            payload.pop("gift_name", None)
+        payload["danmaku_text"] = ""
+        self._enqueue(payload)
 
     def _enqueue(self, item: dict[str, Any]) -> bool:
         priority = classify_support_priority(item)
@@ -240,7 +328,7 @@ class SupportEventScheduler:
             return (room, uid, "like")
         if event_type != "gift":
             return None
-        if str(payload.get("provider_event_id") or "").strip():
+        if str(payload.get("provider_event_id") or "").strip() or "gift_burst_items" in payload:
             return None
         gift_name = str(payload.get("gift_name") or "").strip()
         if not room or not uid or not gift_name:
@@ -275,10 +363,7 @@ class SupportEventScheduler:
         if combo_key is not None:
             self._finalized_combos.pop(combo_key, None)
 
-    def _submit_combo(self, item: dict[str, Any]) -> bool:
-        key = self._combo_key(item)
-        if key is None:
-            return self._enqueue(item)
+    def _submit_combo(self, key: tuple[str, ...], item: dict[str, Any], *, linked_delivery: bool = False) -> bool:
         now = time.monotonic()
         self._prune_finalized_combos(now)
         if key in self._finalized_combos:
@@ -308,17 +393,18 @@ class SupportEventScheduler:
                 self._non_negative_int(current.get("combo_count")),
             )
             previous_value = self._non_negative_int(current.get("gift_value"))
-        count = max(
-            previous_count,
-            self._non_negative_int(item.get("gift_count")),
-            self._non_negative_int(item.get("combo_count")),
-        )
-        value = max(
-            previous_value,
-            self._non_negative_int(item.get("gift_value")),
-        )
+        incoming_count = self._non_negative_int(item.get("gift_count"))
+        incoming_value = self._non_negative_int(item.get("gift_value"))
+        if linked_delivery:
+            delivered_count, delivered_value = self._combo_delivery_totals.get(key, (0, 0))
+            incoming_count += delivered_count
+            incoming_value += delivered_value
+            self._combo_delivery_totals[key] = (incoming_count, incoming_value)
+        # Individual delivery amounts and cumulative platform updates can cover the same gifts.
+        count = max(previous_count, incoming_count, self._non_negative_int(item.get("combo_count")))
+        value = max(previous_value, incoming_value)
         combo_end = item.get("combo_end") is True
-        if current is not item and count == previous_count and value == previous_value and not combo_end:
+        if current is not item and count == previous_count and value == previous_value and not (combo_end or linked_delivery):
             return False
         current["gift_count"] = count
         current["gift_num"] = count
@@ -340,12 +426,17 @@ class SupportEventScheduler:
                 timer.cancel()
                 self._retire_task(timer)
             self._combos.pop(key, None)
+            self._combo_delivery_totals.pop(key, None)
             return self._enqueue_finalized_combo(key, current, now)
-        self._combo_deadlines[key] = now + self._combo_idle_seconds
+        self._wait_for_gift(key, now + self._combo_idle_seconds)
+        return True
+
+    def _wait_for_gift(self, key: tuple[str, ...], deadline: float) -> None:
+        self._idle.clear()
+        self._combo_deadlines[key] = deadline
         timer = self._combo_tasks.get(key)
         if timer is None or timer.done():
             self._combo_tasks[key] = asyncio.create_task(self._finalize_combo_after_idle(key))
-        return True
 
     async def _finalize_combo_after_idle(self, key: tuple[str, ...]) -> None:
         task = asyncio.current_task()
@@ -360,7 +451,10 @@ class SupportEventScheduler:
                     continue
                 self._combo_deadlines.pop(key, None)
                 payload = self._combos.pop(key, None)
-                if payload is not None:
+                self._combo_delivery_totals.pop(key, None)
+                if payload is not None and key[0] == _GIFT_BURST:
+                    self._enqueue_gift_burst(key, payload)
+                elif payload is not None:
                     self._enqueue_finalized_combo(key, payload, time.monotonic())
                 return
         except asyncio.CancelledError:
@@ -395,23 +489,36 @@ class SupportEventScheduler:
         return accepted
 
     @staticmethod
+    def _is_linked_gift_delivery(payload: dict[str, Any]) -> bool:
+        return (
+            payload.get("event_type") == "gift"
+            and payload.get("provider_event_type") == "SEND_GIFT"
+            and payload.get("support_verified") is True
+            and payload.get("support_evidence") == "bilibili_typed_command"
+            and bool(payload.get("combo_id"))
+        )
+
+    @staticmethod
     def _combo_key(payload: dict[str, Any]) -> tuple[str, ...] | None:
-        if str(payload.get("provider_event_type") or "").upper() != "COMBO_SEND":
+        if (
+            str(payload.get("provider_event_type") or "").upper() != "COMBO_SEND"
+            and not SupportEventScheduler._is_linked_gift_delivery(payload)
+        ):
             return None
         room = str(payload.get("room_ref") or payload.get("room_id") or "")
         uid = str(payload.get("uid") or "")
         combo_id = str(payload.get("combo_id") or "")
         if combo_id:
-            return (room, uid, combo_id)
+            return (_GIFT_COMBO, room, uid, combo_id)
         gift_name = str(payload.get("gift_name") or "")[:80]
-        return (room, uid, "COMBO_SEND", gift_name)
+        return (_GIFT_COMBO, room, uid, "COMBO_SEND", gift_name)
 
     @staticmethod
     def _combo_identity_conflict(current: dict[str, Any], item: dict[str, Any]) -> str:
         for field in (
             "event_type",
-            "provider_event_type",
             "uid",
+            "gift_id",
             "gift_name",
             "coin_type",
             "combo_id",
@@ -654,6 +761,8 @@ class SupportEventScheduler:
         self._dispatch_generation += 1
         self._queue.clear()
         self._combos.clear()
+        self._combo_delivery_totals.clear()
+        self._gift_bursts.clear()
         self._combo_deadlines.clear()
         for task in self._combo_tasks.values():
             task.cancel()
