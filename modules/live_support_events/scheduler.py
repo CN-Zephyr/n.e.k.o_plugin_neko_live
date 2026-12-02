@@ -404,8 +404,17 @@ class SupportEventScheduler:
         count = max(previous_count, incoming_count, self._non_negative_int(item.get("combo_count")))
         value = max(previous_value, incoming_value)
         combo_end = item.get("combo_end") is True
-        if current is not item and count == previous_count and value == previous_value and not (combo_end or linked_delivery):
+        missing_identity = {
+            field: item[field]
+            for field in ("coin_type", "gift_id", "gift_name")
+            if not current.get(field) and item.get(field)
+        }
+        if (
+            current is not item and count == previous_count and value == previous_value
+            and not (combo_end or linked_delivery or missing_identity)
+        ):
             return False
+        current.update(missing_identity)
         current["gift_count"] = count
         current["gift_num"] = count
         current["combo_count"] = count

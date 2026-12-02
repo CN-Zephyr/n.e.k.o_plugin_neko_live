@@ -276,6 +276,39 @@ async def test_distinct_single_gifts_keep_their_receipts_but_share_one_thanks(ru
         await support.teardown()
 
 
+@pytest.mark.parametrize("native_arrives_first", [False, True])
+async def test_combo_without_currency_uses_confirmed_gold_and_final_count(runtime, native_arrives_first):
+    runtime.config.live_enabled = True
+    runtime.config.live_mode = "solo_stream"
+    runtime.config.dry_run = False
+    runtime.safety_guard.set_connected(True)
+    ingest = BiliLiveIngestModule()
+    ingest.ctx = runtime
+    ingest._room_id = 100
+    runtime.bili_live_ingest = ingest
+    runtime._accepting_live_events = True
+    listener = DanmakuListener(room_id=100, callbacks={"on_event": ingest._on_live_event})
+    support = runtime.live_support_events
+    await support.setup(runtime)
+    try:
+        native = {"uid": 42, "uname": "guest", "combo_id": "group-1", "combo_num": 2}
+        if native_arrives_first:
+            await listener._dispatch_message("COMBO_SEND", {"data": native})
+        await listener._dispatch_message("SEND_GIFT", {"data": {
+            "uid": 42, "uname": "guest", "giftId": 7, "giftName": "Flower", "num": 1,
+            "coin_type": "gold", "total_coin": 10000, "tid": "delivery-1", "combo_id": "group-1",
+        }})
+        await listener._dispatch_message("COMBO_SEND", {"data": {**native, "combo_num": 3, "combo_end": True}})
+        await support._scheduler.wait_idle()
+        [message] = runtime.plugin.pushed_messages
+        delivered = message["parts"][0]["text"]
+        assert "support_label: Flower" in delivered
+        assert "gift_num: 3" in delivered
+        assert "support_tier: high" in delivered
+    finally:
+        await support.teardown()
+
+
 async def test_interact_word_v2_dispatches_entry_and_follow():
     got: list[tuple[str, object]] = []
     entries: list[str] = []

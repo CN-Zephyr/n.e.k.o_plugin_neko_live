@@ -1019,20 +1019,21 @@ class DanmakuListener:
         from .livedanmaku import GiftInfo, MedalInfo, MessageType
         from .livedanmaku import LiveDanmaku as _LD
         d = data.get("data", {})
-        coin_type = str(d.get("coin_type") or "silver").strip().lower()
+        coin_type = str(d.get("coin_type") or "").strip().lower()
         if coin_type not in {"gold", "silver"}:
-            coin_type = "silver"
+            coin_type = ""
+        gift_name = str(d.get("gift_name") or "").strip()
         return _LD(
             msg_type=MessageType.MSG_GIFT,
             uid=int(d.get("uid", 0)),
             nickname=str(d.get("uname", "")),
-            text=f"连击 {d.get('combo_num', 1)} 个 {d.get('gift_name', '礼物')}",
+            text=f"连击 {d.get('combo_num', 1)} 个 {gift_name or '礼物'}",
             room_id=int(data.get("room_id", 0)),
             guard_level=int(d.get("guard_level", 0)),
             user_level=int(d.get("level", 0)),
             gift=GiftInfo(
                 gift_id=int(d.get("gift_id", 0)),
-                gift_name=str(d.get("gift_name", "礼物")),
+                gift_name=gift_name,
                 num=int(d.get("combo_num", 1)),
                 total_coin=int(d.get("total_coin", 0)),
                 coin_type=coin_type,
