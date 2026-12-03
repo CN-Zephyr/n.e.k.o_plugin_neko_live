@@ -519,14 +519,18 @@ class BiliLiveIngestModule(BaseModule):
             gift_coin_type = gift.get("coin_type")
         else:
             gift_coin_type = getattr(gift, "coin_type", None)
+        batch_combo_id = value("batch_combo_id")
+        combo_count = value("combo_count", "combo_num")
+        if batch_combo_id:
+            combo_count = value("batch_combo_num") or combo_count
         source = {
             "support_verified": True,
             "support_evidence": "bilibili_typed_command",
             "provider_event_type": normalized_cmd,
             "provider_event_id": support_event_id(value),
             "provider_timestamp_ms": value("provider_timestamp_ms"),
-            "combo_id": value("combo_id", "batch_combo_id"),
-            "combo_count": value("combo_count", "combo_num"),
+            "combo_id": batch_combo_id or value("combo_id"),
+            "combo_count": combo_count,
             "combo_end": value("combo_end"),
             "coin_type": value("coin_type", "gift_coin_type") or gift_coin_type,
         }

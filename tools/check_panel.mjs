@@ -544,13 +544,18 @@ try {
     viewer_store: { writable: true, capacity_reasons: ['profile_count', 'file_size'] },
   }
   const messages = JSON.parse(readFileSync(resolve(root, 'i18n/zh-CN.json'), 'utf8'))
-  const renderInteraction = event => kit.render(kit.h(window.__Panel, {
-    state: { ...panelState, recent_results: [{ event }] },
+  const songCalls = []
+  const renderInteraction = (event, overrides = {}) => kit.render(kit.h(window.__Panel, {
+    state: { ...panelState, recent_results: [{ event }], ...overrides },
     t: key => key.startsWith('panel.audience.event.') ? messages[key] || key : key,
     api: { refresh: async () => {}, call: async (action, payload) => {
       if (action === 'clear_recent_diagnostics') {
         settingsCalls.push(action)
         return { cleared: true }
+      }
+      if (action === 'song_request_advance') {
+        songCalls.push(JSON.parse(JSON.stringify(payload)))
+        return { ok: true, status: payload.skip ? 'skipped' : 'opened' }
       }
       assert.equal(action, 'update_config')
       if (rejectSettings) throw new Error('test save failure')
@@ -574,6 +579,36 @@ try {
     await new Promise(resolve => setTimeout(resolve, 0))
     assert.ok(panelContainer.textContent.includes(expected), expected)
   }
+  const queueState = { queue: [{ id: 'sr_first', song: '冷太阳', viewer: '试听观众' }], requests: [] }
+  renderInteraction({}, {
+    config: { ...panelState.config, song_request_enabled: true, song_request_backend: 'playlist' },
+    song_request: queueState,
+  })
+  await new Promise(resolve => setTimeout(resolve, 20))
+  assert.ok(panelContainer.textContent.includes('冷太阳 · 试听观众'))
+  clickButton('panel.songQueue.open')
+  await new Promise(resolve => setTimeout(resolve, 20))
+  clickButton('panel.songQueue.skip')
+  await new Promise(resolve => setTimeout(resolve, 20))
+  assert.deepEqual(songCalls, [
+    { request_id: 'sr_first', skip: false }, { request_id: 'sr_first', skip: true },
+  ])
+  renderInteraction({}, {
+    config: { ...panelState.config, song_request_enabled: true, song_request_backend: 'bilibili_video' },
+    song_request: { queue: [], requests: [{ nickname: '试听观众', title: '冷太阳', status: 'opened' }] },
+  })
+  await new Promise(resolve => setTimeout(resolve, 20))
+  assert.ok(panelContainer.textContent.includes('试听观众 · 冷太阳'))
+  assert.ok(panelContainer.textContent.includes('panel.interaction.module.songRequest.status.opened'))
+  assert.ok(!panelContainer.textContent.includes('panel.songQueue.open'))
+  renderInteraction({}, {
+    config: { ...panelState.config, song_request_enabled: true, song_request_backend: 'bilibili_video' },
+    song_request: { queue: [], requests: [{ nickname: '试听观众', query: '冷太阳', status: 'search_limited' }] },
+  })
+  await new Promise(resolve => setTimeout(resolve, 20))
+  assert.ok(panelContainer.textContent.includes('panel.interaction.module.songRequest.status.search_limited'))
+  renderInteraction({})
+  await new Promise(resolve => setTimeout(resolve, 20))
   const filterCard = [...panelContainer.querySelectorAll('section.neko-card')].find(card =>
     card.textContent.includes('panel.interaction.module.danmakuFilter.title'))
   assert.ok(filterCard, 'filter settings card must be reachable')

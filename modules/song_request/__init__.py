@@ -1,19 +1,21 @@
-"""Song request (点歌) module: match trigger danmaku and queue songs in custom_music_list."""
+"""Handle live song requests through a playlist or a desktop Bilibili video."""
 
 from __future__ import annotations
 
 import asyncio
+import re
 import time
 import uuid
+import webbrowser
 from collections import deque
 from dataclasses import asdict, dataclass
 from typing import Any
 
-from plugin.sdk.plugin import Err
-from plugin.sdk.plugin.llm_tool import entry_id_for_tool
-
 from ...core.contracts_public import public_text
+from ...core.runtime_live_session import is_current_live_session_event
 from .._base import BaseModule
+from .bilibili_video import SEARCH_MIN_GAP, SearchRateLimited, search_video
+from .queue import SongQueue
 from .settings import (
     DEFAULT_COOLDOWN_SECONDS,
     DEFAULT_TRIGGER_TEXT,
@@ -23,27 +25,25 @@ from .settings import (
     trigger_tuple,
 )
 
-MUSIC_PLUGIN_ID = "custom_music_list"
-ADD_SONG_ENTRY = f"{MUSIC_PLUGIN_ID}:{entry_id_for_tool('add_song_to_playlist')}"
-PLAYLIST_GET_ENTRY = f"{MUSIC_PLUGIN_ID}:playlist_get"
-PLAYLIST_MOVE_ENTRY = f"{MUSIC_PLUGIN_ID}:playlist_move"
-AUTOPLAY_STATUS_ENTRY = f"{MUSIC_PLUGIN_ID}:playlist_autoplay_status"
-
 _CHAT_TYPES = {"", "danmaku", "danmu", "chat"}
-_MUSIC_PLUGIN_DOWN_STATUSES = {"stopped", "crashed", "load_failed", "source_missing"}
-_QUERY_SEPARATORS = " :：,，、"
-_MAX_QUERY_LENGTH = 64
+_QUERY_SEPARATORS = " :：,，、.。!?！？-"
+_QUERY_OPENERS = "《【［[「『（(｛{“‘\" "
+_QUERY_CLOSER = re.compile(r'[》】］\]」』）)｝}”’"]')
+_QUOTED_TITLE = re.compile(r"^(?:(?:【[^】]*】|\[[^\]]*\]|［[^］]*］)\s*)*《([^《》]+)》")
+_NEGATED_REQUEST = re.compile(r"(?:别(?:再|给我)?|不要(?:再|给我)?|不用(?:再|给我)?|不想|(?<!能)不能)\s*$")
+_REQUEST_PARTICLES = {"吗", "么", "嘛", "呀", "啊", "呢", "吧", "了"}
+_MAX_QUERY_LENGTH = 40
 _MAX_RECENT = 50
 _MAX_COOLDOWN_ENTRIES = 1024
-_ADD_TIMEOUT = 15.0
-_CALL_TIMEOUT = 5.0
+_SEARCH_LIMIT_COOLDOWN = 60.0
+_SAME_SONG_COOLDOWN = 90.0
 
 
 @dataclass(frozen=True)
 class SongRequestOutcome:
     """Result of one song request; consumed by the pipeline reply builder."""
 
-    status: str  # queued / dry_run / not_found / empty_query / denied / unavailable / error / cooldown
+    status: str
     query: str
     title: str = ""
     artist: str = ""
@@ -65,10 +65,12 @@ class SongRequestModule(BaseModule):
         self._clock = time.monotonic
         self._cooldowns: dict[str, float] = {}
         self._recent: deque[dict[str, Any]] = deque(maxlen=_MAX_RECENT)
-        # request_id -> music plugin playlist item id, only for queued requests.
-        self._queued_items: dict[str, str] = {}
-        # 加歌后要读回歌单定位新条目；串行化避免两条点歌互相认错条目。
-        self._queue_lock = asyncio.Lock()
+        self.queue = SongQueue()
+        self._generation = 0
+        self._opening_item = ""
+        self._video_busy = False
+        self._next_video_search = 0.0
+        self._opened_videos: deque[tuple[str, float]] = deque(maxlen=64)
 
     def match(self, text: str, *, event_type: str = "danmaku", config: Any = None) -> str | None:
         """Return the song query ("" when only the trigger was sent), or None when not a request."""
@@ -78,30 +80,48 @@ class SongRequestModule(BaseModule):
         if str(event_type or "").strip().lower() not in _CHAT_TYPES:
             return None
         normalized = normalize_match_text(text or "")
-        for trigger in trigger_tuple(getattr(config, "song_request_triggers", DEFAULT_TRIGGER_TEXT)):
-            if normalized.startswith(trigger):
-                return normalized[len(trigger):].strip(_QUERY_SEPARATORS)[:_MAX_QUERY_LENGTH]
+        triggers = trigger_tuple(getattr(config, "song_request_triggers", DEFAULT_TRIGGER_TEXT))
+        for match in re.finditer("|".join(map(re.escape, triggers)), normalized):
+            if _NEGATED_REQUEST.search(normalized, 0, match.start()):
+                continue
+            tail = normalized[match.end():].strip(_QUERY_SEPARATORS)
+            quoted = _QUOTED_TITLE.match(tail)
+            if quoted:
+                return quoted[1].strip()[:_MAX_QUERY_LENGTH]
+            query = _QUERY_CLOSER.split(tail.lstrip(_QUERY_OPENERS), maxsplit=1)[0].strip(_QUERY_SEPARATORS)
+            if query not in _REQUEST_PARTICLES:
+                return query[:_MAX_QUERY_LENGTH]
         return None
 
     async def handle(self, ctx: Any, event: Any, query: str) -> SongRequestOutcome:
         """Apply cooldown, permission and queueing; never raises."""
         config = getattr(ctx, "config", None)
         uid = str(getattr(event, "uid", "") or "").strip()
+        queue = self._session_queue(ctx)
+        if not self.enabled or not config.song_request_enabled or not is_current_live_session_event(ctx, event):
+            return SongRequestOutcome(status="cooldown", query=query)
         remaining = self._cooldown_remaining(uid, config)
         if remaining > 0:
             return SongRequestOutcome(status="cooldown", query=query, cooldown_remaining=remaining)
         # 每次得到回复的点歌（含没权限、没写歌名）都开始冷却，防止刷屏刷出连续回复。
         self._start_cooldown(uid, config)
 
-        query = query.strip()
+        query = public_text(query, max_len=_MAX_QUERY_LENGTH)
         permission = normalize_permission(getattr(config, "song_request_permission", "anyone"))
         if not self._permitted(event, permission, getattr(config, "live_platform", "bilibili")):
             outcome = SongRequestOutcome(status="denied", query=query)
         elif not query:
             outcome = SongRequestOutcome(status="empty_query", query=query)
+        elif getattr(config, "song_request_backend", "playlist") == "bilibili_video":
+            outcome = await self._open_video(ctx, event, query)
         else:
-            outcome = await self._queue_song(ctx, query)
-        self._record(event, outcome)
+            outcome = self._queue_song(ctx, event, query)
+        if (
+            outcome.status != "cooldown"
+            and queue is self._session_queue(ctx)
+            and is_current_live_session_event(ctx, event)
+        ):
+            self._record(event, outcome)
         return outcome
 
     def status(self) -> dict[str, Any]:
@@ -112,79 +132,100 @@ class SongRequestModule(BaseModule):
             "recent_count": len(self._recent),
         }
 
-    async def music_plugin_state(self, ctx: Any) -> str:
-        """Install state of custom_music_list for the panel: ready / not_installed / not_running / unknown."""
-        plugins = _plugins_accessor(ctx)
-        lister = getattr(plugins, "list", None)
-        if not callable(lister):
-            return "unknown"
-        try:
-            listed = await lister(timeout=_CALL_TIMEOUT)
-        except Exception:
-            return "unknown"
-        if isinstance(listed, Err) or not isinstance(getattr(listed, "value", None), list):
-            return "unknown"
-        descriptor = next((d for d in listed.value if isinstance(d, dict) and d.get("plugin_id") == MUSIC_PLUGIN_ID), None)
-        if descriptor is None:
-            return "not_installed"
-        if descriptor.get("enabled") is False or descriptor.get("status") in _MUSIC_PLUGIN_DOWN_STATUSES:
-            return "not_running"
-        return "ready"
+    def _session_queue(self, ctx: Any) -> SongQueue:
+        generation = getattr(ctx, "_live_session_generation", 0)
+        if generation != self._generation:
+            self.queue = SongQueue()
+            self._recent.clear()
+            self._cooldowns.clear()
+            self._opened_videos.clear()
+            self._generation = generation
+        return self.queue
 
-    def recent_requests(self) -> list[dict[str, Any]]:
-        """Public rows for the panel, newest first."""
-        rows = []
-        for row in reversed(self._recent):
-            item = dict(row)
-            item["can_jump"] = row["request_id"] in self._queued_items
-            rows.append(item)
-        return rows
+    def playlist_state(self, ctx: Any) -> dict[str, Any]:
+        return self._session_queue(ctx).snapshot()
 
-    async def jump(self, ctx: Any, request_id: str) -> dict[str, Any]:
-        """Move a queued request to the slot right after the song now playing."""
-        request_id = str(request_id or "").strip()
-        item_id = self._queued_items.get(request_id)
-        if not item_id:
+    def panel_state(self, ctx: Any) -> dict[str, Any]:
+        return {**self.playlist_state(ctx), "requests": self.recent_requests(ctx)}
+
+    def recent_requests(self, ctx: Any = None) -> list[dict[str, Any]]:
+        ctx = ctx if ctx is not None else self.ctx
+        queue = self._session_queue(ctx) if ctx is not None else self.queue
+        ids = {item["id"] for item in queue.items}
+        return [{**row, "can_jump": row["request_id"] in ids} for row in reversed(self._recent)]
+
+    def _playlist_enabled(self, ctx: Any) -> bool:
+        config = ctx.config
+        return (self.enabled and config.song_request_enabled and not config.dry_run
+                and config.song_request_backend == "playlist" and not getattr(ctx, "_stopping", False))
+
+    async def jump(self, ctx: Any, request_id: str, *, session_generation: int | None = None) -> dict[str, Any]:
+        queue = self._session_queue(ctx)
+        if (not self._playlist_enabled(ctx) or self._opening_item
+                or session_generation is not None and session_generation != self._generation
+                or not queue.move_next(request_id)):
             return {"ok": False, "reason": "request_not_queued"}
-        plugins = _plugins_accessor(ctx)
-        if plugins is None:
-            return {"ok": False, "reason": "music_plugin_unavailable"}
-        async with self._queue_lock:
-            status = await _call_json(plugins, AUTOPLAY_STATUS_ENTRY, {})
-            playlist = await _call_json(plugins, PLAYLIST_GET_ENTRY, {})
-            if status is None or playlist is None:
-                return {"ok": False, "reason": "music_plugin_unavailable"}
-            songs = playlist.get("songs") if isinstance(playlist.get("songs"), list) else []
-            index = next(
-                (i for i, song in enumerate(songs) if isinstance(song, dict) and song.get("id") == item_id),
-                None,
-            )
-            if index is None:
-                self._queued_items.pop(request_id, None)
-                return {"ok": False, "reason": "song_left_playlist"}
-            current = status.get("current_index")
-            if isinstance(current, bool) or not isinstance(current, int) or current < 0:
-                # 只有自动下一首在跑时音乐插件才公开当前位置；拿不到就不猜。
-                return {"ok": False, "reason": "current_song_unknown"}
-            if index <= current:
-                self._queued_items.pop(request_id, None)
-                return {"ok": False, "reason": "already_played"}
-            target = current + 1
-            if index != target:
-                moved = await _call_json(plugins, PLAYLIST_MOVE_ENTRY, {"item_id": item_id, "new_index": target})
-                if moved is None:
-                    return {"ok": False, "reason": "move_failed"}
-        self._queued_items.pop(request_id, None)
         for row in self._recent:
             if row["request_id"] == request_id:
                 row["jumped"] = True
                 break
-        return {"ok": True, "new_index": target}
+        return {"ok": True, "new_index": 0}
+
+    async def advance(self, ctx: Any, request_id: str, *, skip: bool = False) -> dict[str, Any]:
+        queue = self._session_queue(ctx)
+
+        def current() -> bool:
+            return (self._playlist_enabled(ctx) and queue is self._session_queue(ctx)
+                    and bool(queue.items) and queue.items[0]["id"] == request_id)
+
+        if self._opening_item or not current():
+            return {"ok": False, "status": "skipped"}
+        item = queue.items[0]
+        if skip:
+            queue.items.pop(0)
+            self._record_queue_result(item, "skipped")
+            return {"ok": True, "status": "skipped"}
+        if not self._start_video_search(ctx):
+            return {"ok": False, "status": "cooldown"}
+        self._opening_item = request_id
+        try:
+            video = await self._lookup_video(item["song"])
+            if not current() or not self._output_allowed(ctx):
+                return {"ok": False, "status": "skipped"}
+            status = "video_not_found"
+            if video:
+                opened = await asyncio.to_thread(webbrowser.open_new_tab, video[0])
+                status = "opened" if opened else "error"
+        except SearchRateLimited:
+            status = "search_limited"
+        except Exception:
+            status = "error"
+        finally:
+            self._opening_item = ""
+            self._finish_video_search()
+        if not current():
+            return {"ok": False, "status": "skipped"}
+        if status == "opened":
+            queue.advance()
+            self._record_queue_result(item, status, title=video[1])
+        else:
+            self._record_queue_result(item, status)
+        return {"ok": status == "opened", "status": status}
+
+    def _record_queue_result(self, item: dict[str, str], status: str, *, title: str = "") -> None:
+        for row in self._recent:
+            if row["request_id"] == item["id"]:
+                row.update(status=status, title=title)
+                break
 
     def config_schema(self) -> list[dict[str, Any]]:
         prefix = "panel.interaction.module.songRequest"
         return [
             {"name": "song_request_enabled", "type": "boolean", "label": f"{prefix}.title", "default": False},
+            {"name": "song_request_backend", "type": "select", "label": f"{prefix}.backend",
+             "default": "playlist", "options": [
+                 {"value": key, "label": f"{prefix}.backend.{key}"} for key in ("playlist", "bilibili_video")
+             ]},
             {"name": "song_request_triggers", "type": "text", "label": f"{prefix}.triggers", "default": DEFAULT_TRIGGER_TEXT},
             {
                 "name": "song_request_permission",
@@ -204,60 +245,81 @@ class SongRequestModule(BaseModule):
             },
         ]
 
-    async def _queue_song(self, ctx: Any, query: str) -> SongRequestOutcome:
-        plugins = _plugins_accessor(ctx)
-        if plugins is None:
-            return SongRequestOutcome(status="unavailable", query=query)
-        try:
-            required = await plugins.require_enabled(MUSIC_PLUGIN_ID, timeout=_CALL_TIMEOUT)
-        except Exception:
-            required = None
-        if required is None or isinstance(required, Err):
-            return SongRequestOutcome(status="unavailable", query=query)
-        if getattr(getattr(ctx, "config", None), "dry_run", False) is True:
-            # dry_run 只验链路：可用性照常检查，但不往歌单里写歌。
-            return SongRequestOutcome(status="dry_run", query=query)
-        async with self._queue_lock:
-            added = await _call_json(plugins, ADD_SONG_ENTRY, {"title": query}, timeout=_ADD_TIMEOUT)
-            if added is None:
-                return SongRequestOutcome(status="error", query=query)
-            output = added.get("output") if isinstance(added.get("output"), dict) else added
-            if added.get("is_error"):
-                status = "not_found" if added.get("error") == "SONG_NOT_FOUND" else "error"
-                return SongRequestOutcome(status=status, query=query)
-            title = public_text(output.get("added_title"), max_len=120)
-            artist = public_text(output.get("added_artist"), max_len=120)
-            total = output.get("playlist_total")
-            total = total if isinstance(total, int) and not isinstance(total, bool) and total > 0 else 0
-            request_id = f"sr_{uuid.uuid4().hex[:12]}"
-            item_id = await self._locate_new_item(plugins, title, artist)
-        if item_id:
-            self._queued_items[request_id] = item_id
-        return SongRequestOutcome(
-            status="queued",
-            query=query,
-            title=title,
-            artist=artist,
-            playlist_total=total,
-            request_id=request_id,
-        )
+    @staticmethod
+    def _output_allowed(ctx: Any, event: Any = None) -> bool:
+        check_output = getattr(getattr(ctx, "safety_guard", None), "before_output", None)
+        return not callable(check_output) or check_output(event, consume_cooldown=False).allowed
 
-    async def _locate_new_item(self, plugins: Any, title: str, artist: str) -> str:
-        """Find the playlist item just appended; add_song_to_playlist does not return its id."""
-        playlist = await _call_json(plugins, PLAYLIST_GET_ENTRY, {})
-        songs = playlist.get("songs") if isinstance(playlist, dict) else None
-        if not isinstance(songs, list):
-            return ""
-        tracked = set(self._queued_items.values())
-        for song in reversed(songs):
-            if not isinstance(song, dict):
-                continue
-            item_id = str(song.get("id") or "")
-            if not item_id or item_id in tracked:
-                continue
-            if public_text(song.get("title"), max_len=120) == title and public_text(song.get("artist"), max_len=120) == artist:
-                return item_id
-        return ""
+    def _start_video_search(self, ctx: Any, event: Any = None) -> bool:
+        now = self._clock()
+        if self._video_busy or now < self._next_video_search or not self._output_allowed(ctx, event):
+            return False
+        self._video_busy = True
+        return True
+
+    async def _lookup_video(self, query: str) -> tuple[str, str] | None:
+        try:
+            return await search_video(query)
+        except SearchRateLimited:
+            self._next_video_search = self._clock() + _SEARCH_LIMIT_COOLDOWN
+            raise
+
+    def _finish_video_search(self) -> None:
+        self._video_busy = False
+        self._next_video_search = max(self._next_video_search, self._clock() + SEARCH_MIN_GAP)
+
+    async def _open_video(self, ctx: Any, event: Any, query: str) -> SongRequestOutcome:
+        if ctx.config.dry_run:
+            return SongRequestOutcome("dry_run", query)
+        key = query.casefold()
+        now = self._clock()
+        if any(song == key and now - opened < _SAME_SONG_COOLDOWN for song, opened in self._opened_videos):
+            return SongRequestOutcome("cooldown", query)
+        if not self._start_video_search(ctx, event):
+            return SongRequestOutcome("cooldown", query)
+        generation = self._generation
+        try:
+            video = await self._lookup_video(query)
+            if not video:
+                return SongRequestOutcome("video_not_found", query)
+            if ctx.config.dry_run:
+                return SongRequestOutcome("dry_run", query)
+            if (
+                not self.enabled
+                or not ctx.config.song_request_enabled
+                or getattr(ctx, "_stopping", False)
+                or ctx.config.song_request_backend != "bilibili_video"
+                or not is_current_live_session_event(ctx, event)
+                or self._generation != generation
+                or not self._output_allowed(ctx, event)
+            ):
+                return SongRequestOutcome("cooldown", query)
+            if not self._permitted(event, ctx.config.song_request_permission, ctx.config.live_platform):
+                return SongRequestOutcome("denied", query)
+            url, title = video
+            if not await asyncio.to_thread(webbrowser.open_new_tab, url):
+                return SongRequestOutcome("error", query)
+            self._session_queue(ctx)
+            if self._generation == generation:
+                self._opened_videos.append((key, self._clock()))
+            return SongRequestOutcome("opened", query, title=title)
+        except SearchRateLimited:
+            return SongRequestOutcome("search_limited", query)
+        except Exception:
+            return SongRequestOutcome("error", query)
+        finally:
+            self._finish_video_search()
+
+    def _queue_song(self, ctx: Any, event: Any, query: str) -> SongRequestOutcome:
+        if ctx.config.dry_run:
+            return SongRequestOutcome("dry_run", query)
+        if not self._playlist_enabled(ctx) or not is_current_live_session_event(ctx, event):
+            return SongRequestOutcome("cooldown", query)
+        queue = self._session_queue(ctx)
+        item = queue.add(public_text(event.nickname, max_len=80), query)
+        if item is None:
+            return SongRequestOutcome("queue_full", query)
+        return SongRequestOutcome("queued", query, title=query, playlist_total=len(queue.items), request_id=item["id"])
 
     def _cooldown_remaining(self, uid: str, config: Any) -> int:
         seconds = _cooldown_seconds(config)
@@ -276,6 +338,8 @@ class SongRequestModule(BaseModule):
         now = self._clock()
         if len(self._cooldowns) >= _MAX_COOLDOWN_ENTRIES:
             self._cooldowns = {key: ts for key, ts in self._cooldowns.items() if now - ts < seconds}
+            if len(self._cooldowns) >= _MAX_COOLDOWN_ENTRIES:
+                self._cooldowns.pop(next(iter(self._cooldowns)))
         self._cooldowns[uid] = now
 
     @staticmethod
@@ -296,7 +360,6 @@ class SongRequestModule(BaseModule):
         self._recent.append(
             {
                 "request_id": outcome.request_id or f"sr_{uuid.uuid4().hex[:12]}",
-                "uid": public_text(getattr(event, "uid", ""), max_len=128),
                 "nickname": public_text(getattr(event, "nickname", ""), max_len=80),
                 "query": public_text(outcome.query, max_len=_MAX_QUERY_LENGTH),
                 "title": outcome.title,
@@ -306,26 +369,6 @@ class SongRequestModule(BaseModule):
                 "jumped": False,
             }
         )
-        live_ids = {row["request_id"] for row in self._recent}
-        for request_id in [key for key in self._queued_items if key not in live_ids]:
-            self._queued_items.pop(request_id, None)
-
-
-def _plugins_accessor(ctx: Any) -> Any:
-    plugin = getattr(ctx, "plugin", None)
-    return getattr(plugin, "plugins", None)
-
-
-async def _call_json(plugins: Any, entry_ref: str, args: dict[str, Any], *, timeout: float = _CALL_TIMEOUT) -> dict[str, Any] | None:
-    """Cross-plugin call returning the payload dict, or None on any failure."""
-    try:
-        result = await plugins.call_entry_json(entry_ref, args, timeout=timeout)
-    except Exception:
-        return None
-    if isinstance(result, Err):
-        return None
-    value = getattr(result, "value", None)
-    return value if isinstance(value, dict) else None
 
 
 def _cooldown_seconds(config: Any) -> int:

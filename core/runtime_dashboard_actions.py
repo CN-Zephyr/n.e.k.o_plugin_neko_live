@@ -27,6 +27,7 @@ def dashboard_actions() -> list[dict[str, str]]:
         "reset_viewer_impression",
         "song_request_status",
         "song_request_jump",
+        "song_request_advance",
         "bili_login",
         "bili_login_check",
         "bili_login_status",

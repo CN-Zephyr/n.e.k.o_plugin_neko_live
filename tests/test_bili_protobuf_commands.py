@@ -46,7 +46,9 @@ def _len_field(number: int, value: bytes | str) -> bytes:
     return _varint((number << 3) | 2) + _varint(len(raw)) + raw
 
 
-def _gift_item(name: str, num: int, total_coin: int, coin_type: str, tid: str) -> bytes:
+def _gift_item(
+    name: str, num: int, total_coin: int, coin_type: str, tid: str, *, field_12: str = "rnd-1",
+) -> bytes:
     return b"".join([
         _int_field(1, 31036),
         _len_field(2, name),
@@ -56,7 +58,7 @@ def _gift_item(name: str, num: int, total_coin: int, coin_type: str, tid: str) -
         _len_field(8, coin_type),
         _len_field(9, tid),
         _int_field(10, 1790000000),
-        _len_field(12, "rnd-1"),
+        _len_field(12, field_12),
         _len_field(18, "投喂"),
     ])
 
@@ -156,6 +158,7 @@ async def test_send_gift_v2_items_without_tid_do_not_use_shared_field_12_for_del
     await listener._dispatch_message("SEND_GIFT_V2", packet)
     assert len(events) == 2
     assert all("provider_event_id" not in event.payload for event in events)
+    assert all("combo_id" not in event.payload for event in events)
     assert not any(ingest._is_duplicate_support_event(event) for event in events)
 
 
@@ -305,6 +308,62 @@ async def test_combo_without_currency_uses_confirmed_gold_and_final_count(runtim
         assert "support_label: Flower" in delivered
         assert "gift_num: 3" in delivered
         assert "support_tier: high" in delivered
+    finally:
+        await support.teardown()
+
+
+@pytest.mark.parametrize("split_after", ["deliveries", "combo", None])
+async def test_v2_deliveries_and_native_combo_produce_one_thanks(runtime, monkeypatch, split_after):
+    monkeypatch.setattr(live_support_events, "GIFT_BURST_IDLE_SECONDS", 0.03)
+    runtime.config.live_enabled = True
+    runtime.config.live_mode = "solo_stream"
+    runtime.config.dry_run = False
+    runtime.config.rate_limit_seconds = 0
+    runtime.safety_guard.set_connected(True)
+    now = 100.0
+    monkeypatch.setattr(safety_guard_cooldown, "time", SimpleNamespace(monotonic=lambda: now))
+    ingest = BiliLiveIngestModule()
+    ingest.ctx = runtime
+    ingest._room_id = 100
+    runtime.bili_live_ingest = ingest
+    runtime._accepting_live_events = True
+    receipts = []
+    runtime.event_bus.subscribe("gift", lambda event: receipts.append(event.payload))
+    listener = DanmakuListener(room_id=100, callbacks={"on_event": ingest._on_live_event})
+    support = runtime.live_support_events
+    await support.setup(runtime)
+    try:
+        batch_id = "batch:gift:combo_id:424242:100:31036:1790000000.25"
+        combo = {"data": {
+            "uid": 424242, "uname": "viewer", "gift_id": 31036, "gift_name": "牛哇牛哇",
+            "coin_type": "gold", "total_coin": 300, "combo_num": 2, "combo_end": True,
+            "combo_id": "gift:combo_id:424242:100:31036:1790000000.24",
+            "batch_combo_id": batch_id, "batch_combo_num": 3,
+        }}
+        if split_after == "combo":
+            await listener._dispatch_message("COMBO_SEND", combo)
+            await support._scheduler.wait_idle()
+            now += 9
+        for index in range(3):
+            item = _gift_item("牛哇牛哇", 1, 100, "gold", f"delivery-{index}", field_12=batch_id)
+            packet = _send_gift_v2(item + _int_field(11, index + 1))
+            await listener._dispatch_message("SEND_GIFT_V2", packet)
+            await listener._dispatch_message("SEND_GIFT_V2", packet)
+        if split_after == "deliveries":
+            await support._scheduler.wait_idle()
+            now += 9
+        if split_after != "combo":
+            await listener._dispatch_message("COMBO_SEND", combo)
+        await support._scheduler.wait_idle()
+        deliveries = [r for r in receipts if r["provider_event_type"] == "SEND_GIFT"]
+        assert [r["provider_event_id"] for r in deliveries] == [f"delivery-{i}" for i in range(3)]
+        assert [r["combo_count"] for r in deliveries] == [1, 2, 3]
+        assert {r["combo_id"] for r in receipts} == {batch_id}
+        assert len(runtime.plugin.pushed_messages) == 1
+        [message] = runtime.plugin.pushed_messages
+        prompt = message["parts"][0]["text"]
+        assert "support_label: 牛哇牛哇" in prompt
+        assert "gift_num: 3" in prompt
     finally:
         await support.teardown()
 

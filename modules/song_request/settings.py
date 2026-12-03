@@ -37,6 +37,10 @@ def trigger_tuple(value: Any) -> tuple[str, ...]:
     return tuple(sorted(triggers, key=len, reverse=True))
 
 
+def normalize_backend(value: Any) -> str:
+    return "bilibili_video" if value == "bilibili_video" else "playlist"
+
+
 def normalize_permission(value: Any) -> str:
     text = value.strip().lower() if isinstance(value, str) else ""
     return text if text in PERMISSIONS else "anyone"

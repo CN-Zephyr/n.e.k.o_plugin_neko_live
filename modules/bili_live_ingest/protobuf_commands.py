@@ -14,6 +14,8 @@ import base64
 import binascii
 from typing import Any, Dict, List, Tuple
 
+from ..live_events.provider_event import BILIBILI_BATCH_COMBO_ID_PREFIX
+
 _WIRE_VARINT = 0
 _WIRE_FIXED64 = 1
 _WIRE_LEN = 2
@@ -147,10 +149,18 @@ def send_gift_v2_to_legacy(packet: dict) -> List[dict]:
             "coin_type": _str(item, 8) or "silver",
             "tid": _str(item, 9),
             "timestamp": _int(item, 10),
-            "rnd": _str(item, 12),
             "action": _str(item, 18),
             "medal_info": medal_info,
         }
+        # Some older schemas call field 12 rnd. Only a Bilibili batch combo
+        # token can link this delivery to COMBO_SEND; tid is the receipt ID.
+        batch_combo_id = _str(item, 12).strip()
+        if (
+            batch_combo_id.startswith(BILIBILI_BATCH_COMBO_ID_PREFIX)
+            and len(batch_combo_id) > len(BILIBILI_BATCH_COMBO_ID_PREFIX)
+        ):
+            data["batch_combo_id"] = batch_combo_id
+            data["batch_combo_num"] = _int(item, 11)
         if blind_gift:
             data["blind_gift"] = blind_gift
         packets.append({"cmd": "SEND_GIFT", "data": data})

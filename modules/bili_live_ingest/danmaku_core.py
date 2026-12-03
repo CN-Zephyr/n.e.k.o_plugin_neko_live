@@ -850,7 +850,8 @@ class DanmakuListener:
             return None
 
         event.provider_event_id = support_event_id(inner.get)
-        combo_id = scalar("combo_id", "batch_combo_id")
+        batch_combo_id = scalar("batch_combo_id")
+        combo_id = batch_combo_id or scalar("combo_id")
         if combo_id is not None:
             event.combo_id = str(combo_id).strip()
 
@@ -864,6 +865,8 @@ class DanmakuListener:
         event.provider_timestamp_ms = max(0, timestamp_ms)
 
         combo_count = scalar("combo_count", "combo_num")
+        if batch_combo_id:
+            combo_count = scalar("batch_combo_num") or combo_count
         try:
             event.combo_count = max(0, int(combo_count)) if combo_count is not None else 0
         except (TypeError, ValueError):

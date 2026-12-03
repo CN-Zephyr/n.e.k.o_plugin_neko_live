@@ -32,6 +32,7 @@ async def dashboard_state(runtime: Any) -> dict[str, Any]:
     )
     speech_explanation = runtime.speech_explanation(live_status, live_state)
     memory_target = getattr(runtime.dispatcher, "live_target_lanlan", None)
+    song_state = getattr(getattr(runtime, "song_request", None), "panel_state", None)
     return {
         "config": runtime.config.to_public_dict(),
         "live_connection": live_connection,
@@ -57,6 +58,7 @@ async def dashboard_state(runtime: Any) -> dict[str, Any]:
         "memory_target": memory_target() if callable(memory_target) else "",
         "memory_forget": runtime.memory_forget_store.status(),
         "modules": runtime.registry.snapshot(),
+        "song_request": song_state(runtime) if callable(song_state) else {},
         "safety": runtime.safety_guard.snapshot(),
         "recent_profiles": profiles,
         "live_session": runtime.live_audience_session.snapshot(),

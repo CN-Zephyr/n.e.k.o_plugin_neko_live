@@ -12,7 +12,7 @@ from plugin.server.application.plugins.ui_query_service import (
 )
 
 
-@pytest.mark.parametrize("action_id", ["song_request_status", "song_request_jump"])
+@pytest.mark.parametrize("action_id", ["song_request_status", "song_request_jump", "song_request_advance"])
 def test_song_controls_are_authorized_by_hosted_ui(action_id: str) -> None:
     method = getattr(NekoLivePlugin, action_id)
     entry_meta = getattr(method, EVENT_META_ATTR)

@@ -81,7 +81,8 @@ const ONBOARDING_STORAGE_KEY = "neko-live:onboarding:v2"
 const BILI_AUTH_RPC_TIMEOUT_MS = 15000
 const SONG_REQUEST_DEFAULT_TRIGGERS = "点歌\n我想听\n来一首\n来首\n放一首\n放首\n求歌"
 const SONG_REQUEST_PERMISSIONS = ["anyone", "fans", "guard"]
-const SONG_REQUEST_STATUSES = ["queued", "dry_run", "not_found", "empty_query", "denied", "unavailable", "error"]
+const SONG_REQUEST_STATUSES = ["queued", "queue_full", "opened", "skipped", "dry_run", "video_not_found", "search_limited", "empty_query", "denied", "cooldown", "error"]
+const SONG_REQUEST_BACKENDS = ["playlist", "bilibili_video"] as const
 
 function CompactTabs(props: { id: string; items: Array<{ id: string; label: any; content: any }> }) {
   const { id, items } = props
@@ -186,6 +187,7 @@ export default function NekoLivePanel(props: PluginSurfaceProps<DashboardState>)
   const idleHostingStatus = safeState.idle_hosting_status || {}
   const activeEngagementStatus = safeState.active_engagement_status || {}
   const liveSession = safeState.live_session || {}
+  const songRequestStatus = safeState.song_request
   const profiles = Array.isArray(safeState.recent_profiles) ? safeState.recent_profiles : []
   const results = Array.isArray(safeState.recent_results) ? safeState.recent_results : []
   const sandboxResults = Array.isArray(safeState.recent_sandbox_results) ? safeState.recent_sandbox_results : []
@@ -208,9 +210,7 @@ export default function NekoLivePanel(props: PluginSurfaceProps<DashboardState>)
   const [filterPrefixesDraft, setFilterPrefixesDraft] = useState("!\n！")
   const [songTriggersDraft, setSongTriggersDraft] = useState(SONG_REQUEST_DEFAULT_TRIGGERS)
   const [songCooldownDraft, setSongCooldownDraft] = useState("30")
-  const [songRequestStatus, setSongRequestStatus] = useState<any>(null)
-  const [songRequestLoading, setSongRequestLoading] = useState(false)
-  const [songRequestHintOpen, setSongRequestHintOpen] = useState(false)
+  const [songAdvancePending, setSongAdvancePending] = useState(false)
   const [songJumpPending, setSongJumpPending] = useState("")
   const [songJumpError, setSongJumpError] = useState("")
   const [connectPending, setConnectPending] = useState(false)
@@ -287,11 +287,6 @@ export default function NekoLivePanel(props: PluginSurfaceProps<DashboardState>)
     twitchValidationGenerationRef.current += 1
   }, [])
 
-  // The song request card needs the music plugin install state once per panel open.
-  useEffect(() => {
-    void loadSongRequestStatus(true)
-  }, [])
-
   useEffect(() => {
     configForm.setValues({
       live_platform: String(config.live_platform || "bilibili"),
@@ -308,6 +303,7 @@ export default function NekoLivePanel(props: PluginSurfaceProps<DashboardState>)
       idle_hosting_enabled: config.idle_hosting_enabled !== false,
       active_engagement_enabled: config.active_engagement_enabled !== false,
       song_request_enabled: config.song_request_enabled === true,
+      song_request_backend: config.song_request_backend === "bilibili_video" ? "bilibili_video" : "playlist",
       song_request_triggers: String(config.song_request_triggers ?? SONG_REQUEST_DEFAULT_TRIGGERS),
       song_request_permission: SONG_REQUEST_PERMISSIONS.includes(String(config.song_request_permission)) ? String(config.song_request_permission) : "anyone",
       song_request_cooldown_seconds: Number.isFinite(Number(config.song_request_cooldown_seconds ?? 30)) ? Number(config.song_request_cooldown_seconds ?? 30) : 30,
@@ -357,6 +353,7 @@ export default function NekoLivePanel(props: PluginSurfaceProps<DashboardState>)
     config.idle_hosting_enabled,
     config.active_engagement_enabled,
     config.song_request_enabled,
+    config.song_request_backend,
     config.song_request_triggers,
     config.song_request_permission,
     config.song_request_cooldown_seconds,
@@ -1188,19 +1185,8 @@ export default function NekoLivePanel(props: PluginSurfaceProps<DashboardState>)
     return rows
   }
 
-  async function loadSongRequestStatus(silent = false): Promise<void> {
-    setSongRequestLoading(true)
-    try {
-      setSongRequestStatus(unwrapActionResult(await props.api.call("song_request_status", {})))
-    } catch (err) {
-      if (!silent) toast.error(err instanceof Error ? err.message : String(err))
-    } finally {
-      setSongRequestLoading(false)
-    }
-  }
-
   async function jumpSongRequest(requestId: string): Promise<void> {
-    if (!requestId || songJumpPending) return
+    if (!requestId || songJumpPending || songAdvancePending) return
     setSongJumpPending(requestId)
     setSongJumpError("")
     try {
@@ -1214,7 +1200,24 @@ export default function NekoLivePanel(props: PluginSurfaceProps<DashboardState>)
     } finally {
       setSongJumpPending("")
     }
-    await loadSongRequestStatus()
+    await refreshDashboard(true)
+  }
+
+  async function advanceSongRequest(skip: boolean): Promise<void> {
+    const requestId = songRequestStatus?.queue?.[0]?.id
+    if (!requestId || songAdvancePending || songJumpPending) return
+    setSongAdvancePending(true)
+    try {
+      const result = unwrapActionResult(await props.api.call("song_request_advance", { request_id: requestId, skip }))
+      if (!result.ok) {
+        toast.error(result.status === "skipped" ? t("panel.songQueue.changed") : songRequestStatusLabel(result.status || "error"))
+      }
+      await refreshDashboard(true)
+    } catch {
+      toast.error(songRequestStatusLabel("error"))
+    } finally {
+      setSongAdvancePending(false)
+    }
   }
 
   async function runViewerProfileAction(action: string, uid: string, scope?: { platform: string; target: string }): Promise<void> {
@@ -2176,7 +2179,7 @@ export default function NekoLivePanel(props: PluginSurfaceProps<DashboardState>)
           setSongTriggersDraft(String(configForm.values.song_request_triggers ?? SONG_REQUEST_DEFAULT_TRIGGERS))
           setSongCooldownDraft(String(configForm.values.song_request_cooldown_seconds ?? 30))
           setSongJumpError("")
-          void loadSongRequestStatus()
+          void refreshDashboard()
         }
         setInteractionDialog(dialog)
       }}>{t("panel.interaction.details")}</Button>
@@ -2333,54 +2336,36 @@ export default function NekoLivePanel(props: PluginSurfaceProps<DashboardState>)
     </Card>
   )
 
-  const musicPluginState = String(songRequestStatus?.music_plugin || "unknown")
-  const musicPluginMissing = musicPluginState === "not_installed" || musicPluginState === "not_running"
-  const musicPluginHint = musicPluginState === "not_installed"
-    ? t("panel.interaction.module.songRequest.musicPluginNotInstalled")
-    : t("panel.interaction.module.songRequest.musicPluginNotRunning")
-  const renderSongRequestCard = (m: any) => musicPluginMissing ? (
-    <div
-      tabIndex={0}
-      aria-disabled="true"
-      aria-describedby={songRequestHintOpen ? "song-request-music-hint" : undefined}
-      onMouseEnter={() => setSongRequestHintOpen(true)}
-      onMouseLeave={() => setSongRequestHintOpen(false)}
-      onFocus={() => setSongRequestHintOpen(true)}
-      onBlur={() => setSongRequestHintOpen(false)}
-      style={{ position: "relative", height: "100%", cursor: "not-allowed", outline: "none" }}
-    >
-      {songRequestHintOpen ? (
-        <div
-          id="song-request-music-hint"
-          role="tooltip"
-          style={{ position: "absolute", left: "50%", top: "50%", transform: "translate(-50%, -50%)", zIndex: 10, maxWidth: "min(280px, calc(100% - 24px))", padding: "8px 12px", borderRadius: "8px", border: "1px solid var(--border)", background: "var(--surface)", color: "var(--text)", fontSize: "13px", lineHeight: "20px", textAlign: "center", boxShadow: "0 6px 20px rgba(0, 0, 0, 0.18)", pointerEvents: "none" }}
-        >
-          {musicPluginHint}
-        </div>
-      ) : null}
-      <div style={{ height: "100%", opacity: 0.5, filter: "grayscale(1)", pointerEvents: "none" }}>
-        <Card>
-          <div style={interactionCardBodyStyle}>
-            {renderInteractionToggle(t("panel.interaction.module.songRequest.title"), false, () => {}, true)}
-            <div style={interactionStatusRowStyle}>
-              <StatusBadge tone="default" label={t("panel.interaction.module.songRequest.musicPluginMissingBadge")} />
-            </div>
-            <Text>{t("panel.interaction.module.songRequest.desc")}</Text>
-            <span style={{ color: "var(--muted)", fontSize: "12px", lineHeight: "18px" }}>{musicPluginHint}</span>
-          </div>
-        </Card>
-      </div>
-    </div>
-  ) : (
+  const songBackend = configForm.values.song_request_backend === "bilibili_video" ? "bilibili_video" : "playlist"
+  const songQueue = songRequestStatus?.queue || []
+  const songQueueDisabled = songAdvancePending || !!songJumpPending || !!config.dry_run
+  const renderSongRequestCard = (m: any) => (
     <Card>
       <div style={interactionCardBodyStyle}>
         {renderInteractionToggle(t("panel.interaction.module.songRequest.title"), !!configForm.values.song_request_enabled, (v) => { applySettingsPatch({ song_request_enabled: v }) })}
         <div style={interactionStatusRowStyle}>
-          <StatusBadge tone={configForm.values.song_request_enabled && m ? "success" : "default"} label={!configForm.values.song_request_enabled ? t("panel.modules.off") : (m ? t("panel.interaction.module.songRequest.badge") : t("panel.modules.soon"))} />
+          <StatusBadge tone={configForm.values.song_request_enabled && m ? "success" : "default"} label={!configForm.values.song_request_enabled ? t("panel.modules.off") : t(`panel.interaction.module.songRequest.backend.${songBackend}`)} />
           <StatusBadge tone="info" label={t("panel.interaction.tags.safetyRequired")} />
         </div>
         <Text>{t("panel.interaction.module.songRequest.desc")}</Text>
         {renderInteractionDisabledHint(!!configForm.values.song_request_enabled, "panel.interaction.module.songRequest.disabledHint")}
+        {configForm.values.song_request_enabled && songBackend === "playlist" && songQueue.length > 0 ? (
+          <Stack gap={8}>
+            <ol style={{ maxHeight: 180, overflow: "auto", marginBlock: 4, paddingInlineStart: 24 }}>
+              {songQueue.map(item => <li key={item.id}>{item.song} · {item.viewer}</li>)}
+            </ol>
+            <Toolbar>
+              <Button disabled={songQueueDisabled} onClick={() => { void advanceSongRequest(false) }}>{t("panel.songQueue.open")}</Button>
+              <Button disabled={songQueueDisabled} onClick={() => { void advanceSongRequest(true) }}>{t("panel.songQueue.skip")}</Button>
+            </Toolbar>
+          </Stack>
+        ) : null}
+        {configForm.values.song_request_enabled && songBackend === "bilibili_video" && songRequestRows[0] ? (
+          <div style={interactionStatusRowStyle}>
+            <Text>{[songRequestRows[0].nickname, songRequestRows[0].title || songRequestRows[0].query].filter(Boolean).join(" · ")}</Text>
+            <StatusBadge tone={songRequestStatusTone(songRequestRows[0].status)} label={songRequestStatusLabel(songRequestRows[0].status)} />
+          </div>
+        ) : null}
         {renderInteractionDetailsButton("song_request")}
       </div>
     </Card>
@@ -2391,7 +2376,7 @@ export default function NekoLivePanel(props: PluginSurfaceProps<DashboardState>)
     SONG_REQUEST_STATUSES.includes(status) ? t(`panel.interaction.module.songRequest.status.${status}`) : (status || "-")
   )
   const songRequestStatusTone = (status: string) => (
-    status === "queued" ? "success" : status === "error" || status === "unavailable" ? "danger" : "warning"
+    status === "queued" || status === "opened" ? "success" : status === "error" ? "danger" : "warning"
   )
 
   const renderIdleHostingCard = () => (
@@ -2514,6 +2499,12 @@ export default function NekoLivePanel(props: PluginSurfaceProps<DashboardState>)
     <Stack gap={12}>
       <Text>{t("panel.interaction.module.songRequest.desc")}</Text>
       {interactionModuleById.song_request ? <ModuleHealthBadge module={interactionModuleById.song_request} t={t} /> : null}
+      <Field label={t("panel.interaction.module.songRequest.backend")}>
+        <Select value={songBackend} disabled={settingsSaving || songAdvancePending}
+          options={SONG_REQUEST_BACKENDS.map(value => ({ value, label: t(`panel.interaction.module.songRequest.backend.${value}`) }))}
+          onChange={value => { applySettingsPatch({ song_request_backend: value }) }}
+        />
+      </Field>
       <Field label={t("panel.interaction.module.songRequest.permission")}>
         <Select
           value={String(configForm.values.song_request_permission || "anyone")}
@@ -2541,7 +2532,7 @@ export default function NekoLivePanel(props: PluginSurfaceProps<DashboardState>)
       </Toolbar>
       <Toolbar>
         <Text>{t("panel.interaction.module.songRequest.recent")}</Text>
-        <Button tone="default" disabled={songRequestLoading} onClick={() => { void loadSongRequestStatus() }}>{t("panel.actions.refreshStatus")}</Button>
+        <Button tone="default" onClick={() => { void refreshDashboard(true) }}>{t("panel.actions.refreshStatus")}</Button>
       </Toolbar>
       {songJumpError ? <span style={{ color: "var(--danger)", fontSize: "13px" }}>{songJumpError}</span> : null}
       {songRequestRows.length ? (
@@ -2549,7 +2540,7 @@ export default function NekoLivePanel(props: PluginSurfaceProps<DashboardState>)
           data={songRequestRows.map((row: any, index: number) => ({ ...row, id: String(row.request_id || index) }))}
           rowKey="id"
           columns={[
-            { key: "nickname", label: t("panel.columns.nickname"), render: (row: any) => row.nickname || row.uid || "-" },
+            { key: "nickname", label: t("panel.columns.nickname"), render: (row: any) => row.nickname || "-" },
             {
               key: "query",
               label: t("panel.interaction.module.songRequest.song"),
@@ -2565,8 +2556,8 @@ export default function NekoLivePanel(props: PluginSurfaceProps<DashboardState>)
               label: t("panel.columns.op"),
               render: (row: any) => row.jumped
                 ? <StatusBadge tone="info" label={t("panel.interaction.module.songRequest.jumped")} />
-                : row.can_jump
-                  ? <Button tone="info" disabled={!!songJumpPending} onClick={() => { void jumpSongRequest(String(row.request_id || "")) }}>{t("panel.interaction.module.songRequest.jump")}</Button>
+                : row.can_jump && configForm.values.song_request_enabled && songBackend === "playlist"
+                  ? <Button tone="info" disabled={songQueueDisabled} onClick={() => { void jumpSongRequest(String(row.request_id || "")) }}>{t("panel.interaction.module.songRequest.jump")}</Button>
                   : "-",
             },
           ]}

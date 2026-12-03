@@ -190,6 +190,7 @@ class NekoLivePlugin(NekoPluginBase):
                 "content_filter_terms": {"type": "string"},
                 "danmaku_response_enabled": {"type": "boolean"},
                 "live_support_events_enabled": {"type": "boolean"},
+                "song_request_backend": {"type": "string", "enum": ["playlist", "bilibili_video"]},
                 "warmup_hosting_enabled": {"type": "boolean"},
                 "idle_hosting_enabled": {"type": "boolean"},
                 "active_engagement_enabled": {"type": "boolean"},
@@ -709,18 +710,32 @@ class NekoLivePlugin(NekoPluginBase):
     async def song_request_status(self, **_):
         runtime = self._runtime()
         module = getattr(runtime, "song_request", None)
-        recent = getattr(module, "recent_requests", None)
-        state = getattr(module, "music_plugin_state", None)
-        return Ok({
-            "requests": recent() if callable(recent) else [],
-            "music_plugin": await state(runtime) if callable(state) else "unknown",
-        })
+        state = getattr(module, "panel_state", None)
+        return Ok(state(runtime) if callable(state) else {"queue": [], "current": None, "requests": []})
+
+    @ui.action(id="song_request_advance", label=tr("panel.songQueue.open"), group="song_request", order=25)
+    @plugin_entry(
+        id="song_request_advance",
+        name=tr("panel.songQueue.open"),
+        description=tr("entries.song_request_advance.description"),
+        input_schema={
+            "type": "object",
+            "properties": {"request_id": {"type": "string"}, "skip": {"type": "boolean"}},
+            "required": ["request_id"],
+        },
+    )
+    async def song_request_advance(self, request_id="", skip=False, **_):
+        runtime = self._runtime()
+        advance = getattr(getattr(runtime, "song_request", None), "advance", None)
+        if not callable(advance):
+            return Ok({"ok": False, "status": "error"})
+        return Ok(await advance(runtime, request_id, skip=skip is True))
 
     @ui.action(id="song_request_jump", label=tr("entries.song_request_jump.name"), group="song_request", order=20, refresh_context=True)
     @plugin_entry(
         id="song_request_jump",
         name=tr("entries.song_request_jump.name", default="点歌插队"),
-        description=tr("entries.song_request_jump.description", default="把一条已入队的点歌移到当前播放歌曲之后。"),
+        description=tr("entries.song_request_jump.description", default="把一条点歌移到本场歌单的队首。"),
         input_schema={
             "type": "object",
             "properties": {"request_id": {"type": "string"}},

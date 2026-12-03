@@ -285,6 +285,34 @@ async def test_linked_delivery_and_native_combo_share_one_acknowledgement(native
 
 
 @pytest.mark.asyncio
+async def test_bilibili_linked_batch_keeps_three_second_delivery_window(monkeypatch):
+    now = 100.0
+    monkeypatch.setattr(scheduler_module, "time", SimpleNamespace(monotonic=lambda: now))
+    dispatched = []
+
+    async def dispatch(payload):
+        dispatched.append(payload)
+
+    scheduler = SupportEventScheduler(dispatch=dispatch, gift_burst_idle_seconds=3.0)
+    batch_id = "batch:gift:combo_id:42:100:7:1790000000.25"
+    delivery = {**_payload("delivery", value=100, coin_type="gold"), "combo_id": batch_id, "gift_count": 1}
+    try:
+        assert scheduler.submit(delivery)
+        [deadline] = scheduler._combo_deadlines.values()
+        assert deadline == 103.0
+        now = 102.0
+        assert scheduler.submit({**delivery, "provider_event_id": "delivery-2"})
+        [deadline] = scheduler._combo_deadlines.values()
+        assert deadline == 105.0
+        assert scheduler.submit({**_combo_payload("combo", 2, combo_end=True), "combo_id": batch_id})
+        await scheduler.wait_idle()
+        [result] = dispatched
+        assert result["gift_count"] == 2
+    finally:
+        await scheduler.close()
+
+
+@pytest.mark.asyncio
 async def test_combo_updates_dispatch_once_at_explicit_end_with_maximum_count():
     dispatched: list[dict] = []
 

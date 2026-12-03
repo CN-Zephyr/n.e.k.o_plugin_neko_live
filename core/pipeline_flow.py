@@ -208,10 +208,16 @@ async def _maybe_handle_song_request(
     # 模块缺失或仍是 ReservedModule 占位时视为功能不可用，走原有路由。
     if not callable(match) or not callable(handle):
         return None
-    query = match(event.danmaku_text or "", event_type="danmaku", config=ctx.config)
+    raw = event.raw if isinstance(event.raw, dict) else {}
+    if raw.get("support_verified") is True:
+        return None
+    event_type = raw.get("event_type") or raw.get("type") or ""
+    query = match(event.danmaku_text or "", event_type=str(event_type), config=ctx.config)
     if query is None:
         return None
     outcome = await handle(ctx, event, query)
+    if not is_current_live_session_event(ctx, event):
+        return skip_stale_live_event(ctx, event, identity, profile, steps)
     if str(getattr(outcome, "status", "") or "") == "cooldown":
         # 冷却中直接静默，避免刷屏。
         record_timeline(

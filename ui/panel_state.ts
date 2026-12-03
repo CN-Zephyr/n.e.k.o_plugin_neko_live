@@ -14,6 +14,7 @@ export type LiveConfig = {
   idle_hosting_enabled?: boolean
   active_engagement_enabled?: boolean
   song_request_enabled?: boolean
+  song_request_backend?: "playlist" | "bilibili_video"
   song_request_triggers?: string
   song_request_permission?: string
   song_request_cooldown_seconds?: number
@@ -60,6 +61,11 @@ export type DashboardState = {
   modules?: Array<Record<string, any>>
   recent_profiles?: Array<Record<string, any>>
   recent_results?: Array<Record<string, any>>
+  song_request?: {
+    queue: Array<{ id: string; viewer: string; song: string }>
+    current?: { id: string; viewer: string; song: string } | null
+    requests: Array<Record<string, any>>
+  }
   live_session?: Record<string, any>
   recent_sandbox_results?: Array<Record<string, any>>
   recent_audit?: Array<Record<string, any>>
@@ -90,6 +96,7 @@ export const configDefaults = {
   idle_hosting_enabled: true,
   active_engagement_enabled: true,
   song_request_enabled: false,
+  song_request_backend: "playlist",
   song_request_triggers: "点歌\n我想听\n来一首\n来首\n放一首\n放首\n求歌",
   song_request_permission: "anyone",
   song_request_cooldown_seconds: 30,

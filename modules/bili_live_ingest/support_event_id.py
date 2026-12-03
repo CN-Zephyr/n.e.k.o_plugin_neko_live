@@ -14,7 +14,7 @@ def support_event_id(field: Callable[[str], object]) -> str:
             delivery_id = event_provider_event_id({"provider_event_id": value})
             if delivery_id:
                 return delivery_id
-    # Legacy rnd-only events exist. An empty V2 tid can accompany a shared rnd.
+    # Only legacy rnd-only events use rnd as a fallback. A V2 tid may be empty.
     if has_explicit_field:
         return ""
     return event_provider_event_id({"provider_event_id": field("rnd")})

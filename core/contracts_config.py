@@ -13,6 +13,7 @@ from ..modules.song_request.settings import (
     DEFAULT_COOLDOWN_SECONDS,
     DEFAULT_TRIGGER_TEXT,
     MAX_COOLDOWN_SECONDS,
+    normalize_backend,
     normalize_permission,
     normalize_triggers,
 )
@@ -92,6 +93,7 @@ class LiveConfig:
     viewer_context_limit: int = 6
     roast_strength: RoastStrength = "normal"
     song_request_enabled: bool = False
+    song_request_backend: str = "playlist"
     song_request_triggers: str = DEFAULT_TRIGGER_TEXT
     song_request_permission: str = "anyone"
     song_request_cooldown_seconds: int = DEFAULT_COOLDOWN_SECONDS
@@ -178,6 +180,7 @@ class LiveConfig:
             ),
             roast_strength=roast_strength,  # type: ignore[arg-type]
             song_request_enabled=_safe_bool(raw.get("song_request_enabled"), default=False),
+            song_request_backend=normalize_backend(raw.get("song_request_backend")),
             song_request_triggers=normalize_triggers(raw.get("song_request_triggers")),
             song_request_permission=normalize_permission(raw.get("song_request_permission")),
             song_request_cooldown_seconds=_safe_int(
@@ -303,6 +306,7 @@ class LiveConfig:
             ),
             "roast_strength": self.roast_strength if isinstance(self.roast_strength, str) and self.roast_strength in {"gentle", "normal", "sharp"} else "normal",
             "song_request_enabled": public_bool(self.song_request_enabled, default=False),
+            "song_request_backend": normalize_backend(self.song_request_backend),
             "song_request_triggers": normalize_triggers(self.song_request_triggers),
             "song_request_permission": normalize_permission(self.song_request_permission),
             "song_request_cooldown_seconds": _safe_int(

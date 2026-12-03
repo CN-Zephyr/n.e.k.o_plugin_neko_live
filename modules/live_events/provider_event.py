@@ -27,6 +27,7 @@ _EVENT_TYPE_ALIASES = {
 
 _ROUTABLE_EVENT_TYPES = {"danmaku", "gift", "super_chat", "guard"}
 _SIGNAL_ONLY_EVENT_TYPES = {"gift", "super_chat", "guard"}
+BILIBILI_BATCH_COMBO_ID_PREFIX = "batch:gift:combo_id:"
 _SAFE_PUBLIC_ID_RE = re.compile(r"^[A-Za-z0-9_.:-]{1,128}$")
 _SAFE_ROOM_REF_RE = re.compile(r"^[A-Za-z0-9_.:-]{1,128}$")
 _SENSITIVE_ROOM_REF_MARKERS = (

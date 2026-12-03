@@ -9,6 +9,8 @@ from dataclasses import dataclass
 from enum import IntEnum
 from typing import Any, Awaitable, Callable
 
+from ..live_events.provider_event import BILIBILI_BATCH_COMBO_ID_PREFIX
+
 _PIPELINE_RESULT_STATUSES = (
     "queued",
     "dry_run",
@@ -437,7 +439,11 @@ class SupportEventScheduler:
             self._combos.pop(key, None)
             self._combo_delivery_totals.pop(key, None)
             return self._enqueue_finalized_combo(key, current, now)
-        self._wait_for_gift(key, now + self._combo_idle_seconds)
+        idle_seconds = self._combo_idle_seconds
+        if str(current.get("combo_id") or "").startswith(BILIBILI_BATCH_COMBO_ID_PREFIX):
+            # Keep the delivery window when the V2 and native packets share a batch.
+            idle_seconds = max(idle_seconds, self._gift_burst_idle_seconds)
+        self._wait_for_gift(key, now + idle_seconds)
         return True
 
     def _wait_for_gift(self, key: tuple[str, ...], deadline: float) -> None:
