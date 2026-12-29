@@ -37,7 +37,7 @@ _LOW_VALUE_DANMAKU = {
 
 
 def build_recent_interaction_context(
-    recent_results: Any, *, limit: int = 3
+    recent_results: Any, *, limit: int = 3, hosting: bool = False
 ) -> list[str]:
     lines: list[str] = []
     for result in reversed(list(recent_results or [])):
@@ -46,7 +46,12 @@ def build_recent_interaction_context(
         event = result.get("event") if isinstance(result.get("event"), dict) else {}
         source = str(event.get("source") or "unknown")
         route = route_from_result(result)
-        if source == "idle_hosting":
+        if hosting and source in {"live_danmaku", "manual_live_simulation"}:
+            # Keep the actual reply as a negative example, never the old cue.
+            if not spent_output_text(result):
+                continue
+            line = route
+        elif source == "idle_hosting":
             line = idle_hosting_context_line(route, event)
         elif source == "warmup_hosting":
             line = f"{route} / warmup_hosting: solo opening host beat"

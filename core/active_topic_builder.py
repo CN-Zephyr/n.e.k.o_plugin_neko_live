@@ -66,6 +66,8 @@ def build_topic(
     if isinstance(evidence, list):
         topic["evidence"] = [item[:100] for item in evidence[:3] if isinstance(item, str)]
     remember_topic(selector, topic, key, title, intent, shape)
+    # Sequence IDs stay on the candidate and never enter the outgoing topic.
+    _mark_ambient_chat_used(selector, chosen)
     return topic
 
 
@@ -78,7 +80,6 @@ def remember_topic(
     shape: str,
 ) -> None:
     selector._active_engagement_recent_topic_keys.append(key)
-    _mark_ambient_chat_used(selector, key)
     if title:
         selector._active_engagement_recent_topic_titles.append(title)
     selector._active_engagement_recent_topic_sources.append(str(topic["source"]))
@@ -104,18 +105,11 @@ def remember_topic(
         topic["shape_guard_reason"] = shape_guard_reason
 
 
-def _mark_ambient_chat_used(selector: Any, key: str) -> None:
-    prefix = "ambient_danmaku:"
-    if not key.startswith(prefix):
-        return
-    try:
-        seq = int(key.removeprefix(prefix))
-    except (TypeError, ValueError, OverflowError):
+def _mark_ambient_chat_used(selector: Any, chosen: dict[str, Any]) -> None:
+    if chosen.get("source") not in {"recent_danmaku", "live_thread"}:
         return
     live_events = getattr(selector._runtime, "live_events", None)
     marker = getattr(live_events, "mark_ambient_chat_used", None)
     if callable(marker):
-        try:
+        for seq in chosen.get("_ambient_seqs", ()):
             marker(seq)
-        except Exception:
-            return

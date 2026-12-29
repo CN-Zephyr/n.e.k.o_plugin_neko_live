@@ -162,6 +162,7 @@ def _public_metadata_text(value: Any) -> str:
 async def handle_live_payload(runtime: Any, payload: dict[str, Any]) -> InteractionResult:
     """Process an event from the internal provider and scheduler path."""
     recent_chat_observed = isinstance(payload, _RecentChatObservedPayload)
+    direct_seq = 0
     event = runtime.live_provider.normalize(payload)
     signal_event_type = _signal_event_type(event)
     ensure_trace_id(event)
@@ -173,7 +174,7 @@ async def handle_live_payload(runtime: Any, payload: dict[str, Any]) -> Interact
         if recent_chat_observed:
             event.prior_danmaku = payload.prior_danmaku
         else:
-            observe_live_danmaku(runtime, event)
+            direct_seq = observe_live_danmaku(runtime, event)
     record_timeline(
         runtime,
         event,
@@ -181,7 +182,21 @@ async def handle_live_payload(runtime: Any, payload: dict[str, Any]) -> Interact
         status="ok",
         route=signal_event_type or event.source,
     )
-    return await runtime.pipeline.handle_event(event)
+    return await dispatch_observed_event(runtime, event, direct_seq)
+
+
+async def dispatch_observed_event(runtime: Any, event: ViewerEvent, direct_seq: int) -> InteractionResult:
+    """Direct and sandbox replies have no live_events worker to signal pending work."""
+    if not direct_seq:
+        return await runtime.pipeline.handle_event(event)
+    hub = runtime.live_events
+    generation = runtime._live_session_generation
+    hub.direct_replies += 1
+    try:
+        return await runtime.pipeline.handle_event(event)
+    finally:
+        if generation == runtime._live_session_generation:
+            hub.direct_replies -= 1
 
 
 def observe_live_danmaku(runtime: Any, event: ViewerEvent) -> int:
@@ -194,7 +209,8 @@ def observe_live_danmaku(runtime: Any, event: ViewerEvent) -> int:
     if not callable(observer):
         return 0
     try:
-        seq = max(0, int(observer(event) or 0))
+        # Direct payloads and manual events already enter the reply pipeline.
+        seq = max(0, int(observer(event, direct_reply=True) or 0))
         preceding = getattr(runtime.live_events, "preceding_viewer_danmaku", None)
         if seq and callable(preceding):
             event.prior_danmaku = preceding(event, seq=seq)

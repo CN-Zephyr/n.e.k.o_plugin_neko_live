@@ -185,6 +185,7 @@ def test_shape_guard_keeps_ambient_danmaku_factual_hint(
         {
             "source": "recent_danmaku",
             "key": "ambient_danmaku:7",
+            "_ambient_seqs": [7],
             "title": "cats would win this challenge",
             "preferred_shape": "light_stance",
             "hint": "Treat this as a recent room remark without inventing who said it.",
@@ -225,15 +226,16 @@ async def test_thread_flood_gate_and_evidence_survive_selection_and_delivery_bud
     from plugin.plugins.neko_live.modules.active_engagement.module import ActiveEngagementModule
     from utils.tokenize import count_tokens
     runtime = FakeRuntime()
-    runtime.recent_results.extend([
-        {"status": "pushed", "response_module": "danmaku_response", "event": {"source": "live_danmaku", "uid": "1", "danmaku_text": text}}
-        for text in ("今天的奶茶好喝", "奶茶要加珍珠", "这杯奶茶不错")
-    ])
+    rows = [
+        {"seq": i, "uid": "1", "text": text}
+        for i, text in enumerate(("今天的奶茶好喝", "奶茶要加珍珠", "这杯奶茶不错"), 1)
+    ]
+    runtime.live_events = SimpleNamespace(ambient_chat_snapshot=lambda **_: rows)
     selector = ActiveTopicSelector(runtime)
     flooded = await selector.select_topic()
     assert flooded["source"] not in {"live_thread", "recent_danmaku"}
     assert flooded["recent_topic_skip_reason"] == "single_viewer_flood"
-    runtime.recent_results[-1]["event"]["uid"] = "2"
+    rows[-1]["uid"] = "2"
     runtime._active_engagement_recent_topic_keys.clear()
     topic = await selector.select_topic()
     assert topic["source"] == "live_thread"

@@ -5,6 +5,7 @@ from __future__ import annotations
 from typing import Any
 
 from .contracts import InteractionResult, PipelineStep, ViewerEvent
+from .runtime_live_session import bind_event_to_live_session
 
 
 async def trigger_active_engagement(
@@ -15,29 +16,41 @@ async def trigger_active_engagement(
     health_rows = runtime.runtime_health_rows()
     live_state = runtime.live_state_summary(live_status, health_rows)
     active_status = runtime.active_engagement_status(live_status, live_state)
-    skip_event = active_engagement_basic_event(runtime, live_state, automatic=automatic)
+    event = active_engagement_basic_event(runtime, live_state, automatic=automatic)
 
     if not bool(getattr(runtime.config, "active_engagement_enabled", True)):
-        return record_active_engagement_skip(runtime, skip_event, "active_engagement.disabled")
+        return record_active_engagement_skip(runtime, event, "active_engagement.disabled")
     if runtime.config.live_mode != "solo_stream":
-        return record_active_engagement_skip(runtime, skip_event, "active_engagement.not_solo_stream")
+        return record_active_engagement_skip(runtime, event, "active_engagement.not_solo_stream")
     state = str(live_state.get("state") or "")
     if state == "paused":
-        return record_active_engagement_skip(runtime, skip_event, "active_engagement.paused")
+        return record_active_engagement_skip(runtime, event, "active_engagement.paused")
     if state == "blocked":
-        return record_active_engagement_skip(runtime, skip_event, "active_engagement.blocked")
+        return record_active_engagement_skip(runtime, event, "active_engagement.blocked")
     if state != "quiet" and not (state == "idle" and bool(active_status.get("candidate"))):
-        return record_active_engagement_skip(runtime, skip_event, "active_engagement.not_quiet")
+        return record_active_engagement_skip(runtime, event, "active_engagement.not_quiet")
     if not bool(active_status.get("candidate")):
-        return record_active_engagement_skip(runtime, skip_event, "active_engagement.not_candidate")
+        return record_active_engagement_skip(runtime, event, "active_engagement.not_candidate")
     if not bool(active_status.get("eligible")):
         reason = str(active_status.get("reason") or "not_eligible")
-        return record_active_engagement_skip(runtime, skip_event, f"active_engagement.{reason}")
+        return record_active_engagement_skip(runtime, event, f"active_engagement.{reason}")
     if automatic:
         runtime._active_engagement_last_attempt_at = float(
             runtime._active_engagement_now()
         )
-    event = await active_engagement_event(runtime, live_state, automatic=automatic)
+    session = bind_event_to_live_session(runtime, event)
+    topic = await runtime._select_active_engagement_topic()
+    if not topic:
+        if not getattr(runtime.config, "active_engagement_enabled", True):
+            reason = "disabled"
+        elif runtime.config.live_mode != "solo_stream":
+            reason = "not_solo_stream"
+        elif getattr(runtime, "_live_session_generation", 0) != session:
+            reason = "not_candidate"
+        else:
+            reason = "danmaku_pending"
+        return record_active_engagement_skip(runtime, event, f"active_engagement.{reason}")
+    event.raw["topic_material"] = topic
     result = await runtime.pipeline.handle_event(event)
     if str(getattr(result, "status", "") or "") in {"pushed", "dry_run"}:
         runtime._active_engagement_last_attempt_at = float(runtime._active_engagement_now())
@@ -59,15 +72,6 @@ async def maybe_trigger_active_engagement(runtime: Any) -> InteractionResult | N
         return None
 
     return await trigger_active_engagement(runtime, automatic=True)
-
-
-async def active_engagement_event(
-    runtime: Any, live_state: dict[str, Any], *, automatic: bool = False
-) -> ViewerEvent:
-    topic_material = await runtime._select_active_engagement_topic()
-    event = active_engagement_basic_event(runtime, live_state, automatic=automatic)
-    event.raw["topic_material"] = topic_material
-    return event
 
 
 def active_engagement_basic_event(

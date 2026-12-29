@@ -159,6 +159,8 @@ class LiveHostingDirector:
         live_state = live_hosting_gates.hosting_live_state(self.runtime)
         if not live_hosting_gates.warmup_hosting_candidate(live_state):
             return None
+        if self.runtime._live_events_danmaku_pending():
+            return None
         return await self.trigger_warmup_hosting()
 
     def warmup_hosting_event(self, live_state: dict[str, Any]) -> ViewerEvent:

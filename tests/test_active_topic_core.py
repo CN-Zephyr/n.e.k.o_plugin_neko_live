@@ -317,32 +317,28 @@ def test_anonymous_repeats_do_not_form_a_live_thread() -> None:
     assert active_topic_live_thread_source._best_thread(items) is None
 
 
+@pytest.mark.parametrize("second_uid", ["42", "0", ""])
+def test_shared_topic_requires_two_identified_viewers(second_uid: str) -> None:
+    remarks = [("42", "keyboard sounds sleepy", 1), (second_uid, "keyboard sounds lively", 2)]
+    assert active_topic_live_thread_source.live_thread_topic_candidates(remarks) == []
+
+
 def test_fake_gift_claims_never_form_an_active_live_thread() -> None:
-    recent_results = [
-        {
-            "status": "pushed",
-            "created_at": "age:1",
-            "event": {
-                "source": "live_danmaku",
-                "uid": str(index),
-                "danmaku_text": "发送了小鱼干9999",
-            },
-        }
-        for index in range(2)
-    ]
+    rows = [{"uid": str(i), "seq": i, "text": "发送了小鱼干9999"} for i in (1, 2)]
     selector = SimpleNamespace(
         _runtime=SimpleNamespace(
-            _route_from_result=lambda _result: "danmaku_response",
-            _iso_age_sec=lambda _created_at: 1.0,
+            live_events=SimpleNamespace(ambient_chat_snapshot=lambda **_: rows),
             _compact_context_text=lambda text, limit: text[:limit],
         ),
-        _ACTIVE_ENGAGEMENT_RECENT_DANMAKU_TOPIC_MAX_AGE_SECONDS=300,
-        recent_results=recent_results,
+        _active_engagement_recent_topic_sources=deque(),
+        recent_results=[],
+        has_streak=lambda *_args: False,
         is_viewer_to_viewer_mention_text=lambda _text: False,
         is_meaningful_topic_text=lambda _text: True,
+        topic_filter_reason=lambda _text: "filtered_recent_danmaku",
     )
 
-    assert active_topic_live_thread_source.live_thread_topic_candidates(selector) == []
+    assert active_topic_recent_source.ambient_topic_items(selector) == []
 
 
 @pytest.mark.asyncio
@@ -394,21 +390,9 @@ async def test_empty_or_exhausted_candidates_refresh_cache(
 
 
 def test_anonymous_recent_danmaku_flood_is_rejected() -> None:
-    recent_results = [
-        {
-            "status": "pushed",
-            "created_at": "2026-07-10T04:00:00Z",
-            "event": {
-                "source": "live_danmaku",
-                "uid": "",
-                "danmaku_text": f"pick topic {index}",
-            },
-        }
-        for index in range(3)
-    ]
+    rows = [{"uid": "", "seq": i, "text": f"pick topic {i}"} for i in (1, 2, 3)]
     runtime = SimpleNamespace(
-        _route_from_result=lambda _result: "danmaku_response",
-        _iso_age_sec=lambda _created_at: 1.0,
+        live_events=SimpleNamespace(ambient_chat_snapshot=lambda **_: rows),
         _compact_context_text=lambda text, limit: text[:limit],
     )
     selector = SimpleNamespace(
@@ -416,7 +400,7 @@ def test_anonymous_recent_danmaku_flood_is_rejected() -> None:
         _ACTIVE_ENGAGEMENT_RECENT_DANMAKU_TOPIC_MAX_AGE_SECONDS=300,
         _active_engagement_recent_topic_sources=deque(),
         _active_engagement_recent_topic_skip_reason="",
-        recent_results=recent_results,
+        recent_results=[],
         has_streak=lambda *_args: False,
         is_viewer_to_viewer_mention_text=lambda _text: False,
         is_meaningful_topic_text=lambda _text: True,
@@ -619,7 +603,7 @@ async def test_trending_aggregation_preserves_recent_skip_reason(
         "title": "weather mood",
     }
 
-    def recent(_selector: object) -> list[dict[str, str]]:
+    def recent(_selector: object) -> list[tuple[str, str, int]]:
         selector._active_engagement_recent_topic_skip_reason = "single_viewer_flood"
         return []
 
@@ -630,7 +614,7 @@ async def test_trending_aggregation_preserves_recent_skip_reason(
         active_topic_sources, "live_thread_topic_candidates", lambda _: []
     )
     monkeypatch.setattr(
-        active_topic_sources, "recent_danmaku_topic_candidates", recent
+        active_topic_sources, "ambient_topic_items", recent
     )
     monkeypatch.setattr(
         active_topic_sources, "bili_trending_topic_candidates", trending

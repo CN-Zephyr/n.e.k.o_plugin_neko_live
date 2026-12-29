@@ -12,6 +12,7 @@ from ...core.contracts_public import public_text
 from .recent_chat_relevance import build_relevance_scorer
 
 _EVENT_ID_RE = re.compile(r"^[A-Za-z0-9_.:-]{1,128}$")
+_CJK_SPACE_RE = re.compile(r"(?<=[\u3040-\u30ff\u3400-\u9fff]) +(?=[\u3040-\u30ff\u3400-\u9fff])")
 _SENSITIVE_EVENT_ID_MARKERS = (
     "authorization",
     "cookie",
@@ -31,6 +32,7 @@ class RecentChatRecord:
     nickname: str
     text: str
     observed_at: float
+    repeat_key: str
     selected: bool = False
     ambient_used: bool = False
 
@@ -61,13 +63,34 @@ class RecentChatBuffer:
         self._seen_provider_event_ids: OrderedDict[str, None] = OrderedDict()
         self._dedupe_entries = max(capacity, int(dedupe_entries))
         self._next_seq = 0
+        self._pending_seq = 0
+        self._pending_key = ""
         self._last_now = 0.0
+
+    @property
+    def last_seq(self) -> int:
+        return self._next_seq
+
+    @property
+    def pending_seq(self) -> int:
+        return self._pending_seq
+
+    @pending_seq.setter
+    def pending_seq(self, seq: int) -> None:
+        if seq == self._pending_seq:
+            return
+        self._pending_seq = seq
+        # A burst may evict the winner before dispatch. Retain only its key.
+        self._pending_key = next(
+            (row.repeat_key for row in reversed(self._records) if row.seq == seq), ""
+        )
 
     def reset(self) -> None:
         self._records.clear()
         self._session_tail.clear()
         self._seen_provider_event_ids.clear()
         self._next_seq = 0
+        self.pending_seq = 0
         self._last_now = 0.0
 
     def remember(
@@ -97,6 +120,7 @@ class RecentChatBuffer:
             nickname=_clean_text(nickname, max_length=64),
             text=clean_text,
             observed_at=timestamp,
+            repeat_key=_repeat_key(clean_text),
         )
         self._records.append(record)
         self._session_tail.append(record)
@@ -112,11 +136,19 @@ class RecentChatBuffer:
             return False
         for record in reversed(self._all_records()):
             if record.seq == seq:
+                if record.selected:
+                    return False
                 record.selected = True
+                self._consume_repeats(record.repeat_key)
                 return True
+        if seq == self.pending_seq and self._pending_key:
+            key, self._pending_key = self._pending_key, ""
+            return self._consume_repeats(key)
         return False
 
-    def preceding_viewer_texts(self, *, seq: int, uid: str, text: str) -> tuple[str, ...]:
+    def preceding_viewer_texts(
+        self, *, seq: int, uid: str, text: str, for_reply: bool = False,
+    ) -> tuple[str, ...]:
         """Freeze up to two earlier utterances from this exact viewer/turn.
 
         Selected and unselected messages both supply context. Later arrivals,
@@ -134,12 +166,19 @@ class RecentChatBuffer:
             or now - current.observed_at > self._window_seconds
         ):
             return ()
-        previous = [
+        previous = self._preceding_records(current)
+        if for_reply:
+            for row in previous:
+                if not row.ambient_used:
+                    self._consume_repeats(row.repeat_key, through=seq)
+        return tuple(public_text(row.text, max_len=96) for row in previous)
+
+    def _preceding_records(self, current: RecentChatRecord) -> list[RecentChatRecord]:
+        return [
             row for row in self._records
             if row.uid == current.uid and row.seq < current.seq
             and 0 <= current.observed_at - row.observed_at <= self._window_seconds
         ][-2:]
-        return tuple(public_text(row.text, max_len=96) for row in previous)
 
     def mark_ambient_used(self, seq: int) -> bool:
         if seq <= 0:
@@ -149,14 +188,17 @@ class RecentChatBuffer:
             if record.seq == seq:
                 target = record
                 break
-        if target is None:
+        if target is None or target.ambient_used:
             return False
-        key = (target.uid.casefold(), target.text.casefold())
+        return self._consume_repeats(target.repeat_key)
+
+    def _consume_repeats(self, key: str, *, through: int | None = None) -> bool:
+        # Replies spend the current chorus. Quoted context ends at the original turn.
         changed = False
-        for record in self._all_records():
-            if (record.uid.casefold(), record.text.casefold()) != key:
-                continue
-            if not record.ambient_used:
+        for record in self._records:
+            if through is not None and record.seq > through:
+                break
+            if record.repeat_key == key and not record.ambient_used:
                 record.ambient_used = True
                 changed = True
         return changed
@@ -167,6 +209,7 @@ class RecentChatBuffer:
         limit: int = 1,
         max_age_seconds: float | None = None,
         selected: bool | None = None,
+        for_hook: bool = False,
     ) -> list[dict[str, object]]:
         now = self._clock_now()
         self._prune(now)
@@ -178,17 +221,13 @@ class RecentChatBuffer:
             if now - record.observed_at <= max_age
             and (selected is None or record.selected is selected)
         ][-cap:]
-        return [
-            {
-                "seq": record.seq,
-                "uid": record.uid,
-                "nickname": record.nickname,
-                "text": record.text,
-                "seconds_ago": round(max(0.0, now - record.observed_at), 1),
-                "selected": record.selected,
-            }
-            for record in reversed(records)
-        ]
+        rows = [self._project(record, now=now) for record in reversed(records)]
+        if for_hook:
+            # Keep the original positions and flood counts, even for lookup-only rows.
+            blocked = self._blocked_keys(now, max_age)
+            for record, row in zip(reversed(records), rows):
+                row["lookup_only"] = (record.uid.casefold(), record.repeat_key) in blocked
+        return rows
 
     def ambient_snapshot(
         self,
@@ -298,6 +337,26 @@ class RecentChatBuffer:
         while self._records and self._records[0].observed_at < cutoff:
             self._records.popleft()
 
+    def _blocked_keys(self, now: float, max_age: float) -> set[tuple[str, str]]:
+        # Reserve the same inputs the winner would consume. Replacing or
+        # clearing the winner releases the reservation without changing facts.
+        prior: set[str] = set()
+        if self.pending_seq:
+            pending = next((row for row in self._records if row.seq == self.pending_seq), None)
+            if pending is not None and now - pending.observed_at <= self._window_seconds:
+                prior = {
+                    row.repeat_key for row in self._preceding_records(pending) if not row.ambient_used
+                }
+        return {
+            (record.uid.casefold(), record.repeat_key)
+            for record in self._records
+            if now - record.observed_at <= max_age
+            and (
+                record.selected or record.ambient_used or record.repeat_key == self._pending_key
+                or (record.seq < self.pending_seq and record.repeat_key in prior)
+            )
+        }
+
     def _ambient_records(
         self,
         *,
@@ -306,16 +365,11 @@ class RecentChatBuffer:
     ) -> list[RecentChatRecord]:
         records: list[RecentChatRecord] = []
         seen: set[tuple[str, str]] = set()
-        blocked = {
-            (record.uid.casefold(), record.text.casefold())
-            for record in self._records
-            if now - record.observed_at <= max_age
-            and (record.selected or record.ambient_used)
-        }
+        blocked = self._blocked_keys(now, max_age)
         for record in reversed(self._records):
             if now - record.observed_at > max_age:
                 continue
-            key = (record.uid.casefold(), record.text.casefold())
+            key = (record.uid.casefold(), record.repeat_key)
             if key in blocked or key in seen:
                 continue
             seen.add(key)
@@ -357,6 +411,12 @@ class RecentChatBuffer:
             "seconds_ago": round(max(0.0, now - record.observed_at), 1),
             "selected": record.selected,
         }
+
+
+def _repeat_key(text: str) -> str:
+    # Preserve word boundaries, question intent, decimals and symbols such as C++.
+    folded = _CJK_SPACE_RE.sub("", text.casefold()).replace("？", "?").replace(" ?", "?")
+    return folded.rstrip(" .。!！,，~～…") or folded
 
 
 def _clean_text(value: object, *, max_length: int) -> str:

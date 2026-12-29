@@ -398,7 +398,10 @@ async def test_connect_entry_captures_target_with_real_sdk_context(
     plugin.runtime = runtime
     runtime.plugin.ctx = plugin.ctx
     assert not hasattr(plugin.ctx, "_current_lanlan")
-    with host._lanlan_scope("SelectedCat"):
+    # The pinned SDK and newer hosts use different names for the same scope.
+    character_scope = getattr(host, "_character_scope", None) or host._lanlan_scope
+    with character_scope("SelectedCat"):
+        assert host.current_lanlan == "SelectedCat"
         result = await plugin.connect_live_room(room_id="123", _ctx=entry_context)
     assert result.is_ok()
     assert runtime.live_target_lanlan == expected

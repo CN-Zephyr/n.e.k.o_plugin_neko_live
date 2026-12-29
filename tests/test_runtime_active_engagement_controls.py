@@ -1,14 +1,20 @@
 from __future__ import annotations
 
+import asyncio
 from datetime import datetime, timedelta, timezone
+from types import SimpleNamespace
 
 import pytest
+from plugin.plugins.neko_live.core import safety_guard_cooldown
 from plugin.plugins.neko_live.core.contracts import (
     InteractionResult,
     PipelineStep,
     ViewerEvent,
+    ViewerIdentity,
 )
 from plugin.plugins.neko_live.core.runtime import LiveRuntime
+from plugin.plugins.neko_live.modules.bili_live_ingest import BiliLiveIngestModule
+from plugin.plugins.neko_live.modules.bili_live_ingest.livedanmaku import LiveDanmaku
 
 
 def _created_at_age(seconds: int) -> str:
@@ -340,19 +346,10 @@ async def test_active_engagement_valid_recent_danmaku_clears_prior_skip_reason(
         }
 
     runtime._active_engagement_topic_fetcher = fetch_topics
-    runtime.record_result(
-        InteractionResult(
-            accepted=True,
-            status="pushed",
-            event=ViewerEvent(
-                uid="42",
-                nickname="viewer",
-                danmaku_text="keyboard sounds sleepy tonight",
-                source="live_danmaku",
-            ),
-            steps=[PipelineStep("danmaku_response", "ok"), PipelineStep("neko_dispatcher", "ok")],
-        )
-    )
+    runtime.config.live_mode = "solo_stream"
+    runtime.safety_guard.set_connected(True)
+    runtime.live_events.ctx = runtime
+    runtime.live_events._recent_chat.remember(uid="42", nickname="V", text="keyboard sounds sleepy tonight")
     runtime.record_result(
         InteractionResult(
             accepted=False,
@@ -452,6 +449,96 @@ async def test_auto_active_engagement_triggers_when_solo_stream_is_quiet(runtime
     assert result.status == "dry_run"
     assert result.event.source == "active_engagement"
     assert runtime.recent_results[-1]["event"]["source"] == "active_engagement"
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("buffered", [True, False], ids=["buffered-winner", "scheduled-reply"])
+async def test_auto_active_engagement_yields_to_danmaku_during_topic_fetch(
+    runtime: LiveRuntime, monkeypatch: pytest.MonkeyPatch, buffered: bool,
+) -> None:
+    runtime.config.live_room_id = 123
+    runtime.config.live_enabled = True
+    runtime.config.dry_run = False
+    runtime.config.live_mode = "solo_stream"
+    runtime.config.activity_level = "active"
+    runtime.config.rate_limit_seconds = 20 if buffered else 0
+    runtime.config.avatar_roast_enabled = False
+    runtime.live_room_context = {"platform": "bilibili", "room_ref": "123", "live_status": "live"}
+    await runtime.bili_live_ingest.start_listening(123)
+    runtime.safety_guard.set_connected(True)
+    _record_result_at(runtime, age_seconds=70)
+    hub = runtime.live_events
+    hub.ctx = runtime
+    ingest = BiliLiveIngestModule()
+    ingest.ctx = runtime
+    runtime.bili_live_ingest.normalize = ingest.normalize
+    now = 100.0
+    hub._now = lambda: now
+    monkeypatch.setattr(safety_guard_cooldown, "time", SimpleNamespace(monotonic=lambda: now))
+    release = asyncio.Event()
+    first_started = asyncio.Event()
+    first_finished = asyncio.Event()
+    target = "Blueberry pancakes or strawberry cake"
+
+    def submit(uid: int, text: str) -> None:
+        info = [[], text, [uid, f"u{uid}"], [], [0], 0, 0, 0]
+        hub.submit(LiveDanmaku.from_danmaku({"info": info, "room_id": 123}))
+
+    async def resolve(event: ViewerEvent, **kwargs) -> ViewerIdentity:
+        return ViewerIdentity(uid=event.uid, nickname=event.nickname)
+
+    async def finish_window(delay: float) -> None:
+        nonlocal now
+        await first_finished.wait()
+        now += delay
+
+    runtime.bili_identity.resolve = resolve
+    hub._sleep = finish_window
+    # Stop A after selection with B still buffered, or B just before its worker starts.
+    dispatch = runtime.handle_live_payload if buffered else hub._roast
+
+    async def delayed_dispatch(*args, **kwargs):
+        first_started.set()
+        await release.wait()
+        try:
+            return await dispatch(*args, **kwargs)
+        finally:
+            first_finished.set()
+
+    if buffered:
+        monkeypatch.setattr(runtime, "handle_live_payload", delayed_dispatch)
+    else:
+        monkeypatch.setattr(hub, "_roast", delayed_dispatch)
+
+    async def fetch_topics(limit: int = 6) -> dict:
+        if buffered:
+            submit(41, "I like mangos today")
+        submit(42, target)
+        await first_started.wait()
+        return {"videos": []}
+
+    runtime._active_engagement_topic_fetcher = fetch_topics
+    try:
+        result = await runtime.maybe_trigger_active_engagement()
+        assert first_started.is_set()
+        assert hub.status()["window_open"] is buffered
+    finally:
+        release.set()
+        await asyncio.wait_for(asyncio.gather(*hub._tasks), timeout=3)
+
+    assert result is not None
+    assert result.status == "skipped"
+    assert result.reason == "active_engagement.danmaku_pending"
+    replies = [
+        msg["parts"][0]["text"]
+        for msg in runtime.plugin.pushed_messages
+        if msg["ai_behavior"] == "respond"
+    ]
+    assert len(replies) == (2 if buffered else 1)
+    assert sum(target in text for text in replies) == 1
+    assert target in replies[-1]
+    assert runtime.recent_results[-1]["event"]["source"] == "live_danmaku"
+
 
 @pytest.mark.asyncio
 async def test_auto_active_engagement_respects_minimum_interval(runtime: LiveRuntime) -> None:

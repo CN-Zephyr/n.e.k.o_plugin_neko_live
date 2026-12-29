@@ -77,6 +77,14 @@ class PromptBudgetExceeded(ValueError):
         super().__init__("dispatcher.prompt_budget_exceeded")
 
 
+def fits_live_callback_budget(text: str) -> bool:
+    """Check a structured snapshot before its fields are flattened for delivery."""
+
+    return _estimate_tokens(text) <= HOST_CALLBACK_TOKEN_BUDGET or not _over_budget(
+        text, HOST_CALLBACK_TOKEN_BUDGET,
+    )
+
+
 def prepare_live_delivery_text(
     text: str,
     *,
@@ -328,6 +336,21 @@ def _fit_passive_context(text: str, *, budget: int) -> str:
         return ""
     if not _over_budget(raw, budget):
         return raw
+    # The counter can fall back to UTF-8 bytes between assembly and dispatch.
+    # Keep only complete facts and the boundary, dropping the entire hook.
+    if raw.startswith("[NEKO Live 当前直播会话权威事实｜"):
+        lines = raw.splitlines()
+        if lines[-1].startswith("边界："):
+            required = lines[:2]
+            boundary = lines[-1]
+            for line in lines[2:-1]:
+                if not line.startswith(("近期弹幕（", "- 权威｜")):
+                    break
+                if _over_budget("\n".join([*required, line, boundary]), budget):
+                    break
+                required.append(line)
+            safe = "\n".join([*required, boundary])
+            return safe if not _over_budget(safe, budget) else ""
     kept: list[str] = []
     for part in (part.strip() for part in raw.split("\n\n")):
         if not part:

@@ -25,19 +25,15 @@ async def test_active_engagement_ignores_single_viewer_danmaku_flood_as_topic_ma
         }
 
     runtime._active_engagement_topic_fetcher = fetch_topics
+    runtime.config.live_mode = "solo_stream"
+    runtime.live_events.ctx = runtime
+    runtime.safety_guard.set_connected(True)
     for text in [
         "keyboard sounds sleepy tonight",
         "the chair is judging me",
         "this mug looks dramatic",
     ]:
-        runtime.record_result(
-            InteractionResult(
-                accepted=True,
-                status="pushed",
-                event=ViewerEvent(uid="42", nickname="viewer", danmaku_text=text, source="live_danmaku"),
-                steps=[PipelineStep("danmaku_response", "ok"), PipelineStep("neko_dispatcher", "ok")],
-            )
-        )
+        runtime.live_events._recent_chat.remember(uid="42", nickname="viewer", text=text)
 
     topic = await runtime._select_active_engagement_topic()
 

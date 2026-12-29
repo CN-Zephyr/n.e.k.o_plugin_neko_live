@@ -101,6 +101,7 @@ def _prepare_runtime(runtime, monkeypatch):
 @pytest.mark.asyncio
 async def test_selected_handoff_preserves_exact_turn_through_normalization(runtime, monkeypatch):
     _prepare_runtime(runtime, monkeypatch)
+    runtime.safety_guard.set_connected(True)
     hub = runtime.live_events
     hub.observe_danmaku(_event("我只是一个穷猫猫"))
     current = _event()
@@ -111,6 +112,37 @@ async def test_selected_handoff_preserves_exact_turn_through_normalization(runti
     assert normalized.prior_danmaku == ("我只是一个穷猫猫",)
     assert normalized.danmaku_text == "又笨又懒"
     assert hub._recent_chat.status()["recent_chat_count"] == 3  # No duplicate observation.
+    assert [row["text"] for row in hub.ambient_chat_snapshot()] == ["稍后换话题"]
+
+
+@pytest.mark.parametrize("route", ["selected", "direct", "manual"])
+@pytest.mark.asyncio
+async def test_continuation_remains_lookup_only_after_reply(runtime, monkeypatch, route):
+    _prepare_runtime(runtime, monkeypatch)
+    runtime.safety_guard.set_connected(True)
+    runtime._active_engagement_topic_fetcher = AsyncMock(return_value={"videos": []})
+    hub = runtime.live_events
+    first = "我家的猫叫奶茶"
+    second = "你觉得它的名字好听吗？"
+    hub.observe_danmaku(_event(first))
+    assert [row["text"] for row in hub.ambient_chat_snapshot()] == [first]
+
+    if route == "selected":
+        current = _event(second)
+        seq = hub.observe_danmaku(current)
+        await hub._roast(current, count=2, recent_chat_seq=seq)
+    elif route == "direct":
+        await handle_live_payload(runtime, {
+            "uid": "42", "nickname": "Brettycat", "danmaku_text": second, "event_type": "danmaku",
+        })
+    else:
+        runtime.config.developer_tools_enabled = True
+        await handle_manual_event(runtime, uid="42", nickname="Brettycat", danmaku_text=second)
+
+    normalized = runtime.pipeline.handle_event.call_args.args[0]
+    assert normalized.prior_danmaku == (first,)
+    assert [row["text"] for row in hub.recent_chat_snapshot(limit=2)] == [second, first]
+    assert (await runtime._select_active_engagement_topic())["source"] == "fallback"
 
 
 @pytest.mark.asyncio

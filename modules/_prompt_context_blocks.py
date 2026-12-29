@@ -17,14 +17,17 @@ ROOM_CONTEXT_LINE_LIMIT = 96
 
 
 def recent_context_block(
-    ctx: Any, *, limit: int = RECENT_CONTEXT_DEFAULT_LIMIT, follow_up: bool = False
+    ctx: Any, *, limit: int = RECENT_CONTEXT_DEFAULT_LIMIT, follow_up: bool = False,
+    hosting: bool = False,
 ) -> str:
     provider = getattr(ctx, "recent_interaction_context", None)
     if not callable(provider):
         return ""
     try:
-        raw_lines = provider(limit=limit)
+        raw_lines = provider(limit=limit, hosting=True) if hosting else provider(limit=limit)
     except TypeError:
+        if hosting:
+            return ""
         raw_lines = provider()
     except Exception:
         return ""

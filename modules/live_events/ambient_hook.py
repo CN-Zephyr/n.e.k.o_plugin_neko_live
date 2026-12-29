@@ -129,7 +129,7 @@ def select_ambient_hook(rows: list[dict[str, object]]) -> AmbientHookSelection:
     rejected = Counter()
     candidates: list[_Candidate] = []
     for index, row in enumerate(clean_rows):
-        if row.get("selected") is True:
+        if row.get("selected") is True or row.get("lookup_only") is True:
             rejected["already_selected"] += 1
             continue
         text = _clean_text(row.get("text"))

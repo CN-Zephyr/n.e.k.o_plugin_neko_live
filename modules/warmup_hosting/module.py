@@ -35,7 +35,7 @@ class WarmupHostingModule(BaseModule):
                 strength,
                 activity_level,
                 live_host_theme_block(self.ctx, kind="host"),
-                recent_context_block(self.ctx),
+                recent_context_block(self.ctx, hosting=True),
             ),
             live_mode=event.live_mode,
             strength=strength,

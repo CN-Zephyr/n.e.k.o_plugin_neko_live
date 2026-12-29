@@ -1,3 +1,5 @@
+import pytest
+from plugin.plugins.neko_live.core.prompt_delivery import HOST_CALLBACK_TOKEN_BUDGET
 from plugin.plugins.neko_live.modules.live_events.ambient_context import (
     AMBIENT_CONTEXT_MAX_CHARS,
     AmbientRoomContext,
@@ -75,6 +77,120 @@ def test_ambient_room_context_keeps_all_positions_and_gate_at_max_row_lengths():
         "在相关时承接“接梗候选”；省略号表示截短，禁止补写。"
     )
     assert len(text) <= AMBIENT_CONTEXT_MAX_CHARS
+
+
+def _crowded_snapshot(hook_seq: int) -> str:
+    context = AmbientRoomContext(now=lambda: 100.0)
+    context.remember_support(
+        {"event_type": "gift", "nickname": "alice", "gift_name": "rose"},
+        tier="light",
+    )
+    context.remember_support(
+        {"event_type": "super_chat", "nickname": "乙" * 32, "danmaku_text": "字" * 40},
+        tier="milestone",
+    )
+    rows = [
+        {"seq": seq, "nickname": "甲" * 12, "text": str(seq) * 36, "selected": seq in (3, 1)}
+        for seq in (3, 2, 1, 0)
+    ]
+    return context.build_snapshot(
+        rows[:3],
+        hook_row=rows[3 - hook_seq],
+        hook_reason="selected.continuity",
+    )
+
+
+def test_full_chat_and_support_keep_the_hook_guard_and_query_boundary():
+    text = _crowded_snapshot(hook_seq=2)
+
+    assert len(text) <= AMBIENT_CONTEXT_MAX_CHARS
+    assert text.count("- 权威｜") == 3
+    assert text.count("｜已选中") == 2
+    assert "接梗候选：上一条" in text and "禁止复用上一轮完整回答" in text
+    assert "“已选中”非播放证明，仅供明确查证" in text
+    assert "平台验证事件" not in text
+    assert "上一笔支持" not in text
+
+
+def test_selected_hook_stays_query_only_and_newest_support_takes_priority():
+    text = _crowded_snapshot(hook_seq=3)
+
+    assert len(text) <= AMBIENT_CONTEXT_MAX_CHARS
+    assert "接梗候选：" not in text
+    assert "“已选中”非播放证明，仅供明确查证" in text
+    assert "平台验证事件：\n- 最近一笔支持" in text and "Super Chat" in text
+    assert "上一笔支持" not in text
+
+
+def test_oversized_non_positional_hook_and_its_guidance_are_omitted_together():
+    text = _crowded_snapshot(hook_seq=0)
+
+    assert len(text) <= AMBIENT_CONTEXT_MAX_CHARS
+    assert "接梗候选（" not in text and "表达：正文优先" not in text
+    assert "“已选中”非播放证明，仅供明确查证" in text
+    assert "最近一笔支持" in text and "Super Chat" in text
+
+
+@pytest.mark.parametrize(
+    ("char", "fallback", "with_hook"),
+    [
+        pytest.param("\U00031350", False, False, id="rare-cjk-support"),
+        pytest.param("测", True, False, id="fallback-support"),
+        pytest.param("\U00031350", True, True, id="fallback-hook"),
+        pytest.param("\U00031350", False, True, id="rare-cjk-hook"),
+    ],
+)
+@pytest.mark.asyncio
+async def test_ambient_read_keeps_all_positions_and_complete_guard_at_delivery(
+    runtime, monkeypatch, char, fallback, with_hook,
+):
+    from utils import tokenize
+
+    def unavailable(_text):
+        raise RuntimeError("tokenizer unavailable")
+
+    count_tokens = tokenize.count_tokens
+    if fallback:
+        monkeypatch.setattr(tokenize, "count_tokens", unavailable)
+
+    context = AmbientRoomContext(now=lambda: 100.0)
+    context.remember_support(
+        {"event_type": "super_chat", "nickname": char * 21, "danmaku_text": char * 40},
+        tier="light",
+    )
+    rows = [
+        {"seq": i, "nickname": char * 12, "text": f"{i}{char * 34}?", "selected": True}
+        for i in (3, 2, 1)
+    ]
+    if with_hook:
+        rows[1]["selected"] = False
+    snapshot = context.build_snapshot(
+        rows, hook_row=rows[1] if with_hook else None, hook_reason="selected.question",
+    )
+
+    await runtime.dispatcher.push_ambient_room_context(snapshot, session_key="room")
+    [message] = runtime.plugin.pushed_messages
+    assert message["ai_behavior"] == "read"
+    text = message["parts"][0]["text"]
+    assert text.endswith(
+        "边界：先回应当前说话者；“已选中”非播放证明，仅供明确查证；普通对话只可"
+        "在相关时承接“接梗候选”；省略号表示截短，禁止补写。"
+    )
+    assert text == snapshot
+    assert len(text) <= AMBIENT_CONTEXT_MAX_CHARS
+    assert count_tokens(text) <= HOST_CALLBACK_TOKEN_BUDGET
+    for position, row in zip(("最新", "上一条", "上上条"), rows):
+        assert f"权威｜{position}｜昵称={char * 12}｜弹幕={row['seq']}" in text
+    assert text.count("｜已选中") == (2 if with_hook else 3)
+    expect_hook = with_hook and not fallback
+    assert ("接梗候选：上一条" in text) == expect_hook
+    assert ("禁止复用上一轮完整回答。不相关则忽略。" in text) == expect_hook
+    if fallback:
+        assert len(text.encode("utf-8")) <= HOST_CALLBACK_TOKEN_BUDGET
+        assert "…｜已选中" in text
+    elif not with_hook:
+        assert "最近一笔支持" in text and "Super Chat" in text
+        assert "附言" not in text
 
 
 def test_ambient_room_context_projects_reason_specific_response_intents():
@@ -231,6 +347,25 @@ def test_ambient_room_context_preserves_previous_turn_follow_up_semantics():
     assert "秒前" not in text
     assert "回看紧邻上一轮" not in text
     assert len(text) <= AMBIENT_CONTEXT_MAX_CHARS
+
+
+@pytest.mark.asyncio
+async def test_delivery_preserves_query_boundary_if_tokenizer_fails_after_assembly(runtime, monkeypatch):
+    from utils import tokenize
+
+    snapshot = _crowded_snapshot(hook_seq=2)
+    assert len(snapshot.encode("utf-8")) > HOST_CALLBACK_TOKEN_BUDGET
+
+    def unavailable(_text):
+        raise RuntimeError("tokenizer unavailable")
+
+    monkeypatch.setattr(tokenize, "count_tokens", unavailable)
+    await runtime.dispatcher.push_ambient_room_context(snapshot, session_key="room")
+    text = runtime.plugin.pushed_messages[-1]["parts"][0]["text"]
+    assert text.endswith(snapshot.splitlines()[-1])
+    assert "接梗候选：" not in text
+    assert "禁止复用上一轮完整回答" not in text
+    assert len(text.encode("utf-8")) <= HOST_CALLBACK_TOKEN_BUDGET
 
 
 def test_ambient_room_context_marks_truncated_chat_without_guessable_suffix():

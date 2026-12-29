@@ -7,9 +7,12 @@ from plugin.plugins.neko_live.core.contracts import (
     InteractionResult,
     PipelineStep,
     ViewerEvent,
+    ViewerIdentity,
+    ViewerProfile,
 )
 from plugin.plugins.neko_live.core.runtime import LiveRuntime
 from plugin.plugins.neko_live.modules.active_engagement import ActiveEngagementModule
+from plugin.plugins.neko_live.modules.bili_live_ingest import BiliLiveIngestModule
 
 
 def _created_at_age(seconds: int) -> str:
@@ -92,20 +95,142 @@ async def test_bili_trending_topic_material_gets_replyable_shape_profile(runtime
     assert topic["reply_affordance"] == "viewer can answer in danmaku with one concrete side"
     assert "A/B word choice" in topic["hint"]
 
-def test_recent_danmaku_topic_material_gets_replyable_shape_profile(runtime: LiveRuntime) -> None:
-    runtime.record_result(
-        InteractionResult(
-            accepted=True,
-            status="pushed",
-            event=ViewerEvent(
-                uid="42",
-                nickname="viewer",
-                danmaku_text="keyboard sounds sleepy tonight",
-                source="live_danmaku",
-            ),
+def _enable_ambient(runtime: LiveRuntime) -> None:
+    runtime.config.live_mode = "solo_stream"
+    runtime.live_events.ctx = runtime
+    runtime.safety_guard.set_connected(True)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("count, fresh", [(1, False), (2, False), (2, True)])
+async def test_automatic_hosting_does_not_reopen_selected_danmaku(
+    runtime: LiveRuntime, count: int, fresh: bool,
+) -> None:
+    async def fetch_topics(limit: int = 6) -> dict:
+        return {"videos": []}
+
+    runtime.config.live_room_id = 123
+    runtime.config.live_enabled = True
+    runtime.live_room_context = {"platform": "bilibili", "room_ref": "123", "live_status": "live"}
+    runtime.config.dry_run = False
+    runtime.config.activity_level = "active"
+    runtime._active_engagement_topic_fetcher = fetch_topics
+    await runtime.bili_live_ingest.start_listening(123)
+    _enable_ambient(runtime)
+    chat = runtime.live_events._recent_chat
+    old = ["奶茶加珍珠", "奶茶加椰果"][:count]
+    for index, text in enumerate(old):
+        uid = str(42 + index)
+        seq = chat.remember(uid=uid, nickname="V", text=text)
+        assert chat.mark_selected(seq)
+        runtime.record_result(InteractionResult(
+            accepted=True, status="pushed", created_at=_created_at_age(70 + index),
+            event=ViewerEvent(uid=uid, nickname="V", danmaku_text=text, source="live_danmaku"),
             steps=[PipelineStep("danmaku_response", "ok"), PipelineStep("neko_dispatcher", "ok")],
-        )
+        ))
+    new_text = "keyboard sounds sleepy tonight"
+    if fresh:
+        chat.remember(uid="77", nickname="W", text=new_text)
+
+    result = await runtime.maybe_trigger_active_engagement()
+    assert result is not None and result.status == "pushed"
+    assert result.event.raw["topic_material"]["source"] == ("recent_danmaku" if fresh else "fallback")
+    (message,) = runtime.plugin.pushed_messages
+    assert message["ai_behavior"] == "respond"
+    prompt = message["parts"][0]["text"]
+    assert all(text not in prompt for text in old)
+    assert (new_text in prompt) == fresh
+    assert not chat.ambient_snapshot()
+    assert [r["text"] for r in chat.session_tail_snapshot(limit=3, selected=True)] == old[::-1]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("copies", [1, 2, 3])
+@pytest.mark.parametrize("selected", [True, False])
+async def test_same_batch_chorus_is_spent_once(runtime: LiveRuntime, copies: int, selected: bool) -> None:
+    async def fetch_topics(limit: int = 6) -> dict:
+        return {"videos": []}
+
+    _enable_ambient(runtime)
+    runtime._active_engagement_topic_fetcher = fetch_topics
+    chat = runtime.live_events._recent_chat
+    text = "今天的键盘声好像下雨了"
+    runtime.live_events._now = lambda: 100.0
+    winner = chat.remember(uid="42", nickname="V", text=text)
+    for index in range(copies):
+        chat.remember(uid=str(50 + index), nickname="W", text=text)
+    if selected:
+        assert chat.mark_selected(winner)
+    else:
+        assert chat.mark_ambient_used(winner)
+    assert (await runtime._select_active_engagement_topic())["source"] == "fallback"
+    assert chat.session_tail_snapshot()[0]["text"] == text
+    runtime.live_events._now = lambda: 170.0
+    chat.remember(uid="99", nickname="X", text=text)
+    assert (await runtime._select_active_engagement_topic())["source"] == "recent_danmaku"
+
+
+@pytest.mark.asyncio
+async def test_topic_selection_rechecks_danmaku_after_trending_fetch(runtime: LiveRuntime) -> None:
+    _enable_ambient(runtime)
+    chat = runtime.live_events._recent_chat
+    seq = chat.remember(uid="42", nickname="V", text="keyboard sounds sleepy tonight")
+
+    async def fetch_topics(limit: int = 6) -> dict:
+        assert chat.mark_selected(seq)
+        return {"videos": []}
+
+    runtime._active_engagement_topic_fetcher = fetch_topics
+    assert (await runtime._select_active_engagement_topic())["source"] == "fallback"
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("manual", [False, True])
+async def test_direct_pipeline_input_is_not_a_second_hosting_candidate(
+    runtime: LiveRuntime, monkeypatch: pytest.MonkeyPatch, manual: bool,
+) -> None:
+    _enable_ambient(runtime)
+    runtime.config.developer_tools_enabled = True
+    runtime.config.live_enabled = True
+    runtime.config.dry_run = True
+
+    async def handle(event: ViewerEvent) -> InteractionResult:
+        return InteractionResult(accepted=True, status="dry_run", event=event)
+
+    monkeypatch.setattr(runtime.pipeline, "handle_event", handle)
+    payload = {"uid": "42", "nickname": "V", "danmaku_text": "keyboard sounds sleepy tonight"}
+    if manual:
+        await runtime.handle_manual_event(**payload)
+    else:
+        runtime.bili_live_ingest = BiliLiveIngestModule()
+        runtime.bili_live_ingest.ctx = runtime
+        await runtime.handle_live_payload({**payload, "event_type": "danmaku"})
+    assert runtime.live_events.recent_chat_snapshot(limit=1)[0]["text"] == payload["danmaku_text"]
+    assert not runtime._recent_danmaku_topic_candidates()
+
+
+@pytest.mark.parametrize("source", ["active_engagement", "idle_hosting", "warmup_hosting"])
+def test_hosting_context_keeps_reply_but_not_viewer_input(runtime: LiveRuntime, source: str) -> None:
+    for text, output in (("奶茶加珍珠", ""), ("奶茶加椰果", "这杯归猫猫")):
+        runtime.record_result(InteractionResult(
+            accepted=True, status="pushed", output=output,
+            event=ViewerEvent(uid="42", nickname="V", danmaku_text=text, source="live_danmaku"),
+            steps=[PipelineStep("danmaku_response", "ok")],
+        ))
+    module = runtime.avatar_roast if source == "idle_hosting" else getattr(runtime, source)
+    request = module.build_request(
+        ViewerEvent(uid="host", nickname="NEKO", source=source, live_mode="solo_stream"),
+        ViewerIdentity(uid="host", nickname="NEKO"), ViewerProfile(uid="host", nickname="NEKO"),
     )
+    assert "奶茶加珍珠" not in request.prompt_text
+    assert "奶茶加椰果" not in request.prompt_text
+    assert "这杯归猫猫" in request.prompt_text
+    assert "奶茶加珍珠" in runtime.recent_interaction_context(limit=2)[1]
+
+
+def test_recent_danmaku_topic_material_gets_replyable_shape_profile(runtime: LiveRuntime) -> None:
+    _enable_ambient(runtime)
+    runtime.live_events._recent_chat.remember(uid="42", nickname="V", text="keyboard sounds sleepy tonight")
 
     topics = runtime._recent_danmaku_topic_candidates()
 
@@ -121,30 +246,22 @@ def test_recent_danmaku_topic_material_gets_replyable_shape_profile(runtime: Liv
 async def test_active_engagement_prefers_recent_live_thread_over_single_topic(
     runtime: LiveRuntime,
 ) -> None:
-    for uid, text in (
-        ("42", "这杯奶茶不好喝"),
-        ("43", "这个奶茶真的不好喝"),
-    ):
-        runtime.record_result(
-            InteractionResult(
-                accepted=True,
-                status="pushed",
-                event=ViewerEvent(
-                    uid=uid,
-                    nickname=f"viewer-{uid}",
-                    danmaku_text=text,
-                    source="live_danmaku",
-                ),
-                steps=[
-                    PipelineStep("danmaku_response", "ok"),
-                    PipelineStep("neko_dispatcher", "ok"),
-                ],
-            )
-        )
+    async def fetch_topics(limit: int = 6) -> dict:
+        return {"videos": []}
+
+    runtime._active_engagement_topic_fetcher = fetch_topics
+    _enable_ambient(runtime)
+    chat = runtime.live_events._recent_chat
+    other = chat.remember(uid="44", nickname="V", text="keyboard sounds sleepy tonight")
+    chat.remember(uid="42", nickname="V", text="这杯奶茶不好喝")
+    chat.remember(uid="43", nickname="W", text="这个奶茶真的不好喝")
 
     topic = await runtime._select_active_engagement_topic()
 
     assert topic["source"] == "live_thread"
+    assert "_ambient_seqs" not in topic
+    assert [row["seq"] for row in chat.ambient_snapshot()] == [other]
+    assert len(chat.session_tail_snapshot(limit=3)) == 3
     assert topic["privacy_classification"] == "viewer_derived"
     assert topic["shape"] == "light_stance"
     assert topic["fun_axis"] == "viewer_callback"
@@ -268,20 +385,17 @@ async def test_active_engagement_prefers_meaningful_recent_danmaku_over_trending
         }
 
     runtime._active_engagement_topic_fetcher = fetch_topics
-    runtime.record_result(
-        InteractionResult(
-            accepted=True,
-            status="pushed",
-            event=ViewerEvent(uid="42", nickname="viewer", danmaku_text="keyboard sounds sleepy tonight", source="live_danmaku"),
-            steps=[PipelineStep("danmaku_response", "ok"), PipelineStep("neko_dispatcher", "ok")],
-        )
-    )
+    _enable_ambient(runtime)
+    seq = runtime.live_events._recent_chat.remember(uid="42", nickname="V", text="keyboard sounds sleepy tonight")
 
     topic = await runtime._select_active_engagement_topic()
 
     assert topic["source"] == "recent_danmaku"
     assert topic["title"] == "keyboard sounds sleepy tonight"
-    assert topic["key"] == "danmaku:keyboard sounds sleepy tonight"
+    assert topic["key"] == f"ambient_danmaku:{seq}"
+    assert "_ambient_seqs" not in topic
+    assert not runtime.live_events.ambient_chat_snapshot()
+    assert (await runtime._select_active_engagement_topic())["source"] != "recent_danmaku"
 
 @pytest.mark.asyncio
 async def test_active_engagement_compacts_long_trending_titles(runtime: LiveRuntime) -> None:
@@ -366,6 +480,39 @@ async def test_active_engagement_falls_back_when_all_external_titles_are_similar
     assert second["source"] == "fallback"
     assert second["key"] != first["key"]
     assert second["recent_topic_skip_reason"] == "similar_topic_title"
+
+@pytest.mark.asyncio
+async def test_refresh_interrupted_by_danmaku_does_not_spend_chat_or_rotate(runtime: LiveRuntime) -> None:
+    _enable_ambient(runtime)
+    chat = runtime.live_events._recent_chat
+    calls = 0
+
+    async def fetch_topics(limit: int = 6) -> dict:
+        nonlocal calls
+        calls += 1
+        if calls == 2:
+            chat.remember(uid="42", nickname="V", text="keyboard sounds sleepy tonight")
+            # Only a real reply admission interrupts a fetch. The unrelated
+            # keyboard comment must remain available for a later turn.
+            runtime.live_events.observe_danmaku(
+                ViewerEvent(
+                    uid="43", nickname="W", danmaku_text="What game next?",
+                    source="live_danmaku", raw={"event_type": "danmaku"},
+                ),
+                direct_reply=True,
+            )
+        return {"videos": [{"title": "first tiny desk choice", "bvid": "BV_FIRST_TOPIC"}]}
+
+    runtime._active_engagement_topic_fetcher = fetch_topics
+    first = await runtime._select_active_engagement_topic()
+    assert first["source"] == "bili_trending"
+    shape_index = runtime._active_engagement_shape_index
+    assert not await runtime._select_active_engagement_topic()
+    assert calls == 2
+    assert chat.ambient_snapshot()
+    assert list(runtime._active_engagement_recent_topic_keys) == [first["key"]]
+    assert runtime._active_engagement_shape_index == shape_index
+
 
 @pytest.mark.asyncio
 async def test_active_engagement_refreshes_trending_when_cached_topics_are_exhausted(

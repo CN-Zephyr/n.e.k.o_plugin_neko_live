@@ -141,9 +141,10 @@ class LiveEventsModule(BaseModule):
     def __init__(self) -> None:
         super().__init__()
         self._best: Any = None
+        self.last_reply_seq = 0
+        self.direct_replies = 0
         self._best_score: float = 0.0
         self._best_order: int = 0
-        self._best_recent_chat_seq: int = 0
         self._buffered_count: int = 0
         self._candidate_summaries: list[dict[str, Any]] = []
         self._flush_task: "asyncio.Task[Any] | None" = None
@@ -257,7 +258,7 @@ class LiveEventsModule(BaseModule):
         self._best = None
         self._best_score = 0.0
         self._best_order = 0
-        self._best_recent_chat_seq = 0
+        self._recent_chat.pending_seq = 0
         self._buffered_count = 0
         self._candidate_summaries = []
 
@@ -266,7 +267,7 @@ class LiveEventsModule(BaseModule):
 
         def _clear_if_current(done_task: "asyncio.Task[Any]") -> None:
             if self._flush_task is done_task:
-                self._flush_task = None
+                self._clear_window()
 
         task.add_done_callback(_clear_if_current)
         return task
@@ -300,6 +301,8 @@ class LiveEventsModule(BaseModule):
         self._last_new_viewer_batch_welcome_at = 0.0
         self._room_topic.reset()
         self._recent_chat.reset()
+        self.last_reply_seq = 0
+        self.direct_replies = 0
         self._ambient_context.reset()
         self._scene_state.reset()
         self._ritual_memory.reset()
@@ -438,6 +441,19 @@ class LiveEventsModule(BaseModule):
         if self._recent_chat.mark_ambient_used(clean_seq):
             self._ambient_chat_used_count += 1
         return rows
+
+    @property
+    def last_danmaku_seq(self) -> int:
+        return self._recent_chat.last_seq
+
+    @property
+    def reply_pending(self) -> bool:
+        # Includes the gap between create_task and its first instruction, and
+        # the winning worker after it detaches from the cooldown window.
+        return self.direct_replies > 0 or any(
+            task is not self._ambient_refresh_task and not task.done() and not task.cancelling()
+            for task in self._tasks
+        )
 
     def ambient_chat_snapshot(self, *, limit: int = 3) -> list[dict[str, object]]:
         """Return low-pressure, unselected danmaku for existing hosting turns."""
@@ -624,6 +640,7 @@ class LiveEventsModule(BaseModule):
             self._recent_chat.snapshot(
                 limit=AMBIENT_HOOK_SCAN_LIMIT,
                 max_age_seconds=AMBIENT_CHAT_RETENTION_SECONDS,
+                for_hook=True,
             )
         )
         self._record_ambient_hook_selection(hook_selection)
@@ -878,9 +895,20 @@ class LiveEventsModule(BaseModule):
             self._last_candidate_count = 1
             self._last_skip_reason = "co_stream.output_policy_off"
             return
-        if self._is_song_request(text):
+        song = self._is_song_request(text)
+        skip_reason = "" if song else self._reply_skip_reason(event, text=text, score=score)
+        if skip_reason:
+            self._record_reply_skip(event, reason=skip_reason, score=score)
+            return
+        remaining = 0.0 if song else self._cooldown_remaining()
+        self.last_reply_seq = recent_chat_seq
+        if song or (remaining <= 0 and self._flush_task is None):
             # 点歌是指令而非闲聊：不参与窗口择优，也不推进本地冷却，
             # 否则冷却期内会被更高分弹幕挤掉、歌永远进不了队列。
+            if not song:
+                self._mark_dispatch()
+            # Reserve before create_task: hosting can resume before the worker starts.
+            self._recent_chat.mark_selected(recent_chat_seq)
             self._spawn(
                 self._roast(
                     event,
@@ -888,28 +916,7 @@ class LiveEventsModule(BaseModule):
                     candidates=[self._candidate_summary(event, selection_score, 1)],
                     winner_order=1,
                     recent_chat_seq=recent_chat_seq,
-                )
-            )
-            return
-        skip_reason = self._reply_skip_reason(event, text=text, score=score)
-        if skip_reason:
-            self._record_reply_skip(
-                event,
-                reason=skip_reason,
-                score=score,
-            )
-            return
-        remaining = self._cooldown_remaining()
-        if remaining <= 0 and self._flush_task is None:
-            # 空闲态：首条即时锐评，保留已验证 DoD。
-            self._mark_dispatch()
-            self._spawn(
-                self._roast(
-                    event,
-                    count=1,
-                    candidates=[self._candidate_summary(event, selection_score, 1)],
-                    winner_order=1,
-                    recent_chat_seq=recent_chat_seq,
+                    prior_danmaku=() if song else self.preceding_viewer_danmaku(event, seq=recent_chat_seq),
                 )
             )
             return
@@ -924,12 +931,12 @@ class LiveEventsModule(BaseModule):
             self._best = event
             self._best_score = selection_score
             self._best_order = order
-            self._best_recent_chat_seq = recent_chat_seq
+            self._recent_chat.pending_seq = recent_chat_seq
         self._buffered_count += 1
         if self._flush_task is None:
             self._track_flush_task(self._spawn(self._flush_after(remaining)))
 
-    def observe_danmaku(self, event: Any) -> int:
+    def observe_danmaku(self, event: Any, *, direct_reply: bool = False) -> int:
         """Record one danmaku without selecting or dispatching a reply.
 
         Provider callbacks and developer simulation both use this observation
@@ -967,6 +974,10 @@ class LiveEventsModule(BaseModule):
             return 0
         if recent_chat_seq <= 0:
             return 0
+        if direct_reply:
+            self.last_reply_seq = recent_chat_seq
+            # Keep the fact for lookup without counting it as a window winner.
+            self._recent_chat.mark_ambient_used(recent_chat_seq)
         self._schedule_ambient_context_refresh()
         if not uid or uid == "0":
             return recent_chat_seq
@@ -1234,8 +1245,10 @@ class LiveEventsModule(BaseModule):
         )
 
     def preceding_viewer_danmaku(self, event: Any, *, seq: int) -> tuple[str, ...]:
+        if self._is_song_request(event_text(event)):
+            return ()
         return self._recent_chat.preceding_viewer_texts(
-            seq=seq, uid=event_uid(event), text=event_text(event),
+            seq=seq, uid=event_uid(event), text=event_text(event), for_reply=True,
         )
 
     def _payload_for_event(self, event: Any, event_type: str) -> dict[str, Any]:
@@ -1394,24 +1407,29 @@ class LiveEventsModule(BaseModule):
             count = self._buffered_count
             candidates = list(self._candidate_summaries)
             winner_order = self._best_order
-            recent_chat_seq = self._best_recent_chat_seq
+            recent_chat_seq = self._recent_chat.pending_seq
+            if event is None or self.ctx is None or not self.enabled:
+                self._clear_window()
+                return
+            if self._recent_chat.mark_selected(recent_chat_seq):
+                self._schedule_ambient_context_refresh()
             # 取出胜者并复位窗口；同步段无 await，不会与 submit 交错（asyncio 单线程）。
             self._clear_window()
-            if event is not None and self.ctx is not None and self.enabled:
-                self._mark_dispatch()
-                await self._roast(
-                    event,
-                    count=count,
-                    candidates=candidates,
-                    winner_order=winner_order,
-                    recent_chat_seq=recent_chat_seq,
-                )
+            self._mark_dispatch()
+            await self._roast(
+                event,
+                count=count,
+                candidates=candidates,
+                winner_order=winner_order,
+                recent_chat_seq=recent_chat_seq,
+            )
         except asyncio.CancelledError:
             if self._flush_task is asyncio.current_task():
                 self._clear_window()
             raise
         except Exception as exc:
-            self._clear_window()
+            if self._flush_task is asyncio.current_task():
+                self._clear_window()
             if self.ctx is not None:
                 self.ctx.audit.record("live_event_flush_failed", type(exc).__name__, level="warning")
 
@@ -1422,6 +1440,7 @@ class LiveEventsModule(BaseModule):
         candidates: list[dict[str, Any]] | None = None,
         winner_order: int = 0,
         recent_chat_seq: int = 0,
+        prior_danmaku: tuple[str, ...] | None = None,
     ) -> None:
         if self.ctx is None:
             return
@@ -1439,7 +1458,10 @@ class LiveEventsModule(BaseModule):
             # selected payload re-enters the shared runtime pipeline.
             payload = mark_recent_chat_observed(
                 payload,
-                prior_danmaku=self.preceding_viewer_danmaku(event, seq=recent_chat_seq),
+                prior_danmaku=(
+                    self.preceding_viewer_danmaku(event, seq=recent_chat_seq)
+                    if prior_danmaku is None else prior_danmaku
+                ),
             )
         record_payload_timeline(
             self.ctx,

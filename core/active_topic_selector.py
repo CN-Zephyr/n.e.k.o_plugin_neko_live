@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from collections.abc import Callable
 from typing import Any
 
 from . import active_topic_builder, active_topic_candidate_picker
@@ -27,13 +28,14 @@ class ActiveTopicSelector(ActiveTopicCompatibilityMixin):
             return
         setattr(self._runtime, name, value)
 
-    async def select_topic(self) -> dict[str, Any]:
+    async def select_topic(self, *, can_commit: Callable[[], bool] | None = None) -> dict[str, Any]:
         candidates = await self.topic_candidates()
+        if can_commit is not None and not can_commit():
+            return {}
         fallback_candidates = self.runtime_fallback_topic_candidates()
         if not fallback_candidates:
             fallback_candidates = self.fallback_topic_candidates()
         fallback = fallback_candidates[0]
-        shape = self.next_shape()
         chosen = fallback
         exhausted_cached_topics = False
         candidate = active_topic_candidate_picker.choose_fresh_candidate(
@@ -47,6 +49,8 @@ class ActiveTopicSelector(ActiveTopicCompatibilityMixin):
         if exhausted_cached_topics:
             active_topic_candidate_picker.clear_topic_cache(self)
             refreshed_candidates = await self.topic_candidates()
+            if can_commit is not None and not can_commit():
+                return {}
             candidate = active_topic_candidate_picker.choose_fresh_candidate(
                 self, refreshed_candidates
             )
@@ -57,4 +61,4 @@ class ActiveTopicSelector(ActiveTopicCompatibilityMixin):
             chosen = active_topic_candidate_picker.choose_fallback_candidate(
                 self, fallback_candidates, fallback
             )
-        return active_topic_builder.build_topic(self, chosen, fallback, shape)
+        return active_topic_builder.build_topic(self, chosen, fallback, self.next_shape())

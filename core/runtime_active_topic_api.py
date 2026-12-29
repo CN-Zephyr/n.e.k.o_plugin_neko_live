@@ -10,7 +10,20 @@ from .active_topic_selector import ActiveTopicSelector
 
 class RuntimeActiveTopicApiMixin:
     async def _select_active_engagement_topic(self) -> dict[str, Any]:
-        return await self.active_topic_selector.select_topic()
+        # Both the initial fetch and a cache refresh can yield to a new reply.
+        # Cancel before the selector spends any chat or rotates topic history.
+        def room_state() -> tuple[int, str, bool, int]:
+            return (
+                self._live_session_generation,
+                self.config.live_mode,
+                self.config.active_engagement_enabled,
+                getattr(self.live_events, "last_reply_seq", 0),
+            )
+
+        initial = room_state()
+        return await self.active_topic_selector.select_topic(
+            can_commit=lambda: room_state() == initial and not self._live_events_danmaku_pending(),
+        )
 
     def _choose_active_engagement_candidate(
         self,

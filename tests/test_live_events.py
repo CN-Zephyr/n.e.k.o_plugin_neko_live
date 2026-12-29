@@ -637,6 +637,87 @@ async def test_switching_from_co_stream_clears_context_for_original_target():
     await hub.teardown()
 
 
+async def test_switching_to_co_stream_keeps_used_remarks_for_lookup_only():
+    ctx = _FakeCtx(remaining=0.0, live_mode="solo_stream")
+    ctx.config.live_enabled = True
+    ctx._accepting_live_events = True
+    ctx.dispatcher = _FakeAmbientDispatcher()
+    hub = await _make_hub(ctx)
+    try:
+        seq = hub.observe_danmaku(_danmaku("42", text="今天的奶茶好喝吗？"))
+        assert hub.mark_ambient_chat_used(seq)
+        ctx.config.live_mode = "co_stream"
+        hub.reconcile_live_mode("solo_stream", "co_stream")
+        await hub._ambient_refresh_task
+        text = ctx.dispatcher.messages[-1]["text"]
+        assert "权威｜最新｜昵称=u42｜弹幕=今天的奶茶好喝吗？" in text
+        assert "接梗候选：" not in text
+    finally:
+        await hub.teardown()
+
+
+@pytest.mark.parametrize("scenario", ["repeat", "outside_scan", "flood"])
+async def test_co_stream_used_rows_still_count_for_hook_filtering(scenario):
+    ctx = _FakeCtx(live_mode="solo_stream")
+    ctx.config.live_enabled = True
+    ctx._accepting_live_events = True
+    ctx.dispatcher = _FakeAmbientDispatcher()
+    hub = await _make_hub(ctx)
+    try:
+        question = "你最喜欢什么颜色的键盘？"
+        if scenario == "outside_scan":
+            hub.observe_danmaku(_danmaku("41", text=question))
+            for uid in range(50, 54):
+                hub.observe_danmaku(_danmaku(str(uid), text="666"))
+        seq = hub.observe_danmaku(_danmaku("42", text=question if scenario == "repeat" else "今天好热"))
+        assert hub.mark_ambient_chat_used(seq)
+        if scenario == "flood":
+            hub.observe_danmaku(_danmaku("42", text="666"))
+        if scenario != "outside_scan":
+            hub.observe_danmaku(_danmaku("42", text=question))
+        ctx.config.live_mode = "co_stream"
+        hub.reconcile_live_mode("solo_stream", "co_stream")
+        await hub._ambient_refresh_task
+        text = ctx.dispatcher.messages[-1]["text"]
+        assert "权威｜最新" in text
+        assert "接梗候选：" not in text
+        assert "接梗候选（" not in text
+    finally:
+        await hub.teardown()
+
+
+@pytest.mark.parametrize("extra", ["none", "chorus", "antecedent"])
+async def test_co_stream_pending_question_is_lookup_only_until_normal_reply(extra):
+    ctx = _FakeCtx(remaining=15.0, live_mode="co_stream")
+    ctx.config.live_enabled = True
+    ctx.dispatcher = _FakeAmbientDispatcher()
+    hub = await _make_hub(ctx)
+    release = asyncio.Event()
+
+    async def wait_for_window(_delay):
+        await release.wait()
+
+    hub._sleep = wait_for_window
+    try:
+        question = "你最喜欢什么颜色的键盘？"
+        if extra == "chorus":
+            hub.observe_danmaku(_danmaku("41", text=question))
+        if extra == "antecedent":
+            hub.observe_danmaku(_danmaku("42", text="这台新键盘的颜色很少见"))
+        hub.submit(_danmaku("42", text=question))
+        await hub._ambient_refresh_task
+        assert hub.status()["window_open"]
+        snapshot = ctx.dispatcher.messages[-1]["text"]
+        assert question in snapshot
+        assert "接梗候选：" not in snapshot
+        release.set()
+        await _drain(hub)
+        assert [row["danmaku_text"] for row in ctx.payloads] == [question]
+        assert "已选中" in ctx.dispatcher.messages[-1]["text"]
+    finally:
+        await hub.teardown()
+
+
 async def test_switching_to_co_stream_publishes_authoritative_empty_snapshot():
     ctx = _FakeCtx(remaining=0.0, live_mode="solo_stream")
     ctx.config.live_enabled = True
@@ -1371,6 +1452,21 @@ def test_ambient_chat_collapses_duplicate_records_and_consumes_the_whole_repeat(
     assert buffer.mark_ambient_used(second) is True
     assert [row["seq"] for row in buffer.ambient_snapshot(limit=5)] == [3]
     assert buffer.mark_ambient_used(first) is False
+
+
+async def test_pending_candidate_only_reserves_the_current_winner():
+    hub = await _make_hub(_FakeCtx(remaining=15.0))
+    try:
+        first = "键盘的声音听起来像雨声"
+        hub.submit(_danmaku("1", text=first))
+        assert not hub.ambient_chat_snapshot()
+        assert not hub.relevant_chat_snapshot(query="键盘")
+        hub.submit(_danmaku("2", text="你觉得这杯奶茶好喝吗？", guard=3))
+        assert [row["text"] for row in hub.ambient_chat_snapshot()] == [first]
+        hub.clear_pending()
+        assert len(hub.ambient_chat_snapshot()) == 2
+    finally:
+        await hub.teardown()
 
 
 def test_recent_chat_relevance_ignores_query_filler_and_matches_local_topic():
@@ -2667,7 +2763,7 @@ async def test_external_flush_cancel_clears_task_reference():
         await blocker.wait()
 
     hub._sleep = _blocked
-    hub.submit(_danmaku("1", text="缓冲中"))
+    hub.submit(_danmaku("1", text="缓冲中的小键盘", guard=1))
     task = hub._flush_task
     assert task is not None
 
@@ -2675,6 +2771,13 @@ async def test_external_flush_cancel_clears_task_reference():
     await asyncio.gather(task, return_exceptions=True)
 
     assert hub._flush_task is None
+    assert hub._recent_chat.pending_seq == 0
+    assert not hub.status()["buffered"]
+    assert hub._recent_chat.ambient_snapshot()
+    blocker.set()
+    hub.submit(_danmaku("2", text="下一个游戏是什么？"))
+    await _drain(hub)
+    assert [p["uid"] for p in ctx.payloads] == ["2"]
 
 
 def test_room_topic_accepts_dict_candidates_with_public_nickname():

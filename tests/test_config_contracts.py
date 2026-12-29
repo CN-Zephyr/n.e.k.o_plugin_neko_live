@@ -1999,8 +1999,8 @@ def test_idle_hosting_prompt_includes_recent_interaction_context_without_metrics
     module = AvatarRoastModule()
     module.ctx = SimpleNamespace(
         config=LiveConfig(roast_strength="normal", dry_run=True),
-        recent_interaction_context=lambda limit=3: [
-            "danmaku_response / live_danmaku from viewer: 猫猫在吗",
+        recent_interaction_context=lambda limit=3, hosting=False: [
+            "NEKO already said: 今天也在",
             "idle_hosting / idle_hosting: solo quiet-room host beat",
         ],
     )
@@ -2011,7 +2011,7 @@ def test_idle_hosting_prompt_includes_recent_interaction_context_without_metrics
     request = module.build_request(event, identity, profile)
 
     assert "Recent spent live material:" in request.prompt_text
-    assert "danmaku_response / live_danmaku from viewer: 猫猫在吗" in request.prompt_text
+    assert "NEKO already said: 今天也在" in request.prompt_text
     assert "idle_hosting / idle_hosting: solo quiet-room host beat" in request.prompt_text
     assert "Do not copy NEKO's previous sentence, joke, or host beat." in request.prompt_text
     assert "these lines are recent room talk" in request.prompt_text
@@ -2114,7 +2114,7 @@ def test_active_engagement_prompt_is_one_light_solo_topic():
     module = ActiveEngagementModule()
     module.ctx = SimpleNamespace(
         config=LiveConfig(activity_level="active", roast_strength="sharp", dry_run=True),
-        recent_interaction_context=lambda limit=3: ["danmaku_response / live_danmaku from viewer: 猫猫聊点什么"],
+        recent_interaction_context=lambda limit=3, hosting=False: ["NEKO already said: 刚才讲过这个了"],
     )
     event = ViewerEvent(uid="__neko_active__", nickname="NEKO", source="active_engagement", live_mode="solo_stream")
     identity = ViewerIdentity(uid=event.uid, nickname=event.nickname)
@@ -2145,7 +2145,7 @@ def test_active_engagement_prompt_treats_recent_reply_path_as_spent_material():
     module = ActiveEngagementModule()
     module.ctx = SimpleNamespace(
         config=LiveConfig(activity_level="active", roast_strength="sharp", dry_run=True),
-        recent_interaction_context=lambda limit=3: [
+        recent_interaction_context=lambda limit=3, hosting=False: [
             "active_engagement / active_engagement: fallback small_challenge / reply: viewer can answer in a few words",
         ],
     )
@@ -2335,7 +2335,7 @@ def test_warmup_hosting_prompt_includes_recent_used_material_blocklist():
     module = WarmupHostingModule()
     module.ctx = SimpleNamespace(
         config=LiveConfig(activity_level="standard", roast_strength="normal", dry_run=True),
-        recent_interaction_context=lambda limit=3: [
+        recent_interaction_context=lambda limit=3, hosting=False: [
             "warmup_hosting / warmup_hosting: NEKO opened with a fish snack bit",
             "idle_hosting / idle_hosting: solo quiet-room host beat",
         ],

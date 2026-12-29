@@ -9,7 +9,7 @@ from typing import Any
 from .avatar_image import MAX_AVATAR_PREVIEW_BYTES, normalize_avatar_jpeg
 from .contracts import InteractionResult, ViewerEvent, ViewerProfile
 from .contracts_public import public_text
-from .runtime_live_input import observe_live_danmaku, remember_live_danmaku_seen
+from .runtime_live_input import dispatch_observed_event, observe_live_danmaku, remember_live_danmaku_seen
 from .runtime_live_session import bind_event_to_live_session
 
 
@@ -107,4 +107,4 @@ async def handle_manual_event(runtime: Any, **kwargs: Any) -> InteractionResult:
     observed = observe_live_danmaku(runtime, event)
     if observed and event.uid and runtime.config.live_enabled and runtime.safety_guard.connected:
         remember_live_danmaku_seen(runtime, event)
-    return await runtime.pipeline.handle_event(event)
+    return await dispatch_observed_event(runtime, event, observed)

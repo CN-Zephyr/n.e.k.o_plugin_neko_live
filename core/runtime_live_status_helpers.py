@@ -67,6 +67,8 @@ class RuntimeLiveStatusHelperMixin:
         return float(self._HOSTING_OUTPUT_COOLDOWN_SECONDS)
 
     def _live_events_danmaku_pending(self) -> bool:
+        if getattr(getattr(self, "live_events", None), "reply_pending", False) is True:
+            return True
         status = getattr(getattr(self, "live_events", None), "status", None)
         if not callable(status):
             return False

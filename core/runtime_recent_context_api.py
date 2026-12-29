@@ -9,9 +9,9 @@ from .viewer_utterance import is_viewer_activity_event
 
 
 class RuntimeRecentContextApiMixin:
-    def recent_interaction_context(self, *, limit: int = 3) -> list[str]:
+    def recent_interaction_context(self, *, limit: int = 3, hosting: bool = False) -> list[str]:
         return recent_context.build_recent_interaction_context(
-            self.recent_results, limit=limit
+            self.recent_results, limit=limit, hosting=hosting
         )
 
     def viewer_session_context(self, uid: str, *, limit: int | None = None) -> list[str]:

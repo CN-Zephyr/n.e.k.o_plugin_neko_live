@@ -73,7 +73,7 @@ class AvatarRoastModule(BaseModule):
         activity_level = self.ctx.config.activity_level if self.ctx else "standard"
         metadata: dict[str, Any] = {}
         if event.source == "idle_hosting":
-            recent_context = recent_context_block(self.ctx)
+            recent_context = recent_context_block(self.ctx, hosting=True)
             host_beat = event.raw.get("host_beat") if isinstance(event.raw, dict) else None
             meme_entries = self._idle_hosting_meme_entries(host_beat)
             prompt_text = self._build_idle_hosting_prompt(
